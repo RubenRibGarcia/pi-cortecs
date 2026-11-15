@@ -1,0 +1,49 @@
+version: 2
+
+updates:
+  # Runtime + dev dependencies. This package ships only devDependencies and
+  # peerDependencies (the Pi host provides the peers), so everything that
+  # Dependabot can actually bump here is a development dependency.
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Europe/Lisbon"
+    # Wait a week after a release before proposing it, so a compromised or
+    # quickly-yanked version does not reach us on day zero.
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "chore"
+      prefix-development: "chore"
+      include: "scope"
+    groups:
+      dev-dependencies:
+        patterns: ["*"]
+        dependency-type: "development"
+        update-types: ["minor", "patch"]
+    ignore:
+      # Injected by the Pi host at runtime; this repo's CI cannot validate a
+      # bump, so version bumps here would only churn the peer ranges.
+      - dependency-name: "@earendil-works/pi-ai"
+      - dependency-name: "@earendil-works/pi-coding-agent"
+
+  # Actions pinned in .github/workflows/{ci,release}.yml.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Europe/Lisbon"
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+    groups:
+      github-actions:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
