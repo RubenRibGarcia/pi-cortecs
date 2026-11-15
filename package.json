@@ -1,0 +1,73 @@
+{
+	"name": "@rrgarcia/pi-cortecs",
+	"version": "0.1.0",
+	"description": "Pi provider extension for Cortecs: model discovery from /v1/models with readable model names and optional EU-native, zero-data-retention and provider filters",
+	"type": "module",
+	"license": "MIT",
+	"author": {
+		"name": "Ruben Ribeiro Garcia",
+		"email": "rubenribeirogarcia@gmail.com",
+		"url": "https://github.com/RubenRibGarcia"
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/RubenRibGarcia/pi-cortecs.git"
+	},
+	"homepage": "https://github.com/RubenRibGarcia/pi-cortecs#readme",
+	"bugs": {
+		"url": "https://github.com/RubenRibGarcia/pi-cortecs/issues"
+	},
+	"keywords": [
+		"pi-package",
+		"pi",
+		"pi-extension",
+		"provider",
+		"cortecs"
+	],
+	"pi": {
+		"changelogPath": "CHANGELOG.md",
+		"extensions": [
+			"./index.ts"
+		]
+	},
+	"files": [
+		"index.ts",
+		"README.md",
+		"CHANGELOG.md",
+		"LICENSE",
+		"config.example.json"
+	],
+	"peerDependencies": {
+		"@earendil-works/pi-ai": "*",
+		"@earendil-works/pi-coding-agent": "*"
+	},
+	"scripts": {
+		"test": "node test.ts",
+		"typecheck": "tsc --noEmit",
+		"lint": "eslint .",
+		"lint:fix": "eslint . --fix",
+		"format": "prettier --write .",
+		"format:check": "prettier --check .",
+		"check": "npm run typecheck && npm run lint && npm run format:check && npm test",
+		"prepublishOnly": "npm run check",
+		"prepare": "husky"
+	},
+	"publishConfig": {
+		"access": "public"
+	},
+	"lint-staged": {
+		"*.{ts,js,json,md,yml,yaml}": "prettier --write",
+		"*.ts": "eslint --fix --max-warnings=0"
+	},
+	"devDependencies": {
+		"@eslint/js": "^10.0.1",
+		"@types/node": "^26.6.6",
+		"eslint": "^10.15.0",
+		"eslint-config-prettier": "^10.1.8",
+		"husky": "^9.1.7",
+		"lint-staged": "^17.6.0",
+		"prettier": "^3.10.1",
+		"typescript": "^6.0.3",
+		"typescript-eslint": "^8.72.2"
+	}
+}

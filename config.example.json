@@ -1,0 +1,7 @@
+{
+	"currency": "USD",
+	"eu_native": true,
+	"allow_zero_data_retention": true,
+	"allowed_providers": [],
+	"quantizations": []
+}

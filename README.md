@@ -1,0 +1,294 @@
+# @rrgarcia/pi-cortecs
+
+A [Pi](https://pi.dev) provider extension for [Cortecs](https://cortecs.ai). It registers the
+`cortecs` provider and builds its model list from the Cortecs API:
+
+| Endpoint                               | Purpose                                                                    |
+| -------------------------------------- | -------------------------------------------------------------------------- |
+| `GET https://api.cortecs.ai/v1/models` | Chat catalog: ids, context size, max output, modalities, features, pricing |
+
+Inference uses `POST /v1/chat/completions` (`api: "openai-completions"`).
+
+## Install
+
+```bash
+pi install npm:@rrgarcia/pi-cortecs                          # from npm
+pi install git:github.com/RubenRibGarcia/pi-cortecs          # from git
+pi install ./pi-cortecs                                      # from a local checkout
+pi -e ./pi-cortecs/index.ts                                  # one invocation, nothing installed
+```
+
+Then `/reload` in a running session, or restart Pi.
+
+The npm name `pi-cortecs` belongs to another package, which is why this one is scoped. The
+provider id it registers is still plain `cortecs`, and its config directory is still
+`.pi/extensions/pi-cortecs/`.
+
+## Setup
+
+```bash
+export CORTECS_API_KEY=...           # inference key
+pi
+```
+
+The inference key can also be stored inside Pi: `/login cortecs` (or
+`pi auth login cortecs --api-key`). A stored key takes precedence over `CORTECS_API_KEY`, and
+`/cortecs` reports which source is in effect.
+
+Pick a model with `/model` (`cortecs/…`), or run
+`CORTECS_API_KEY=... pi --model cortecs/<model-id>`.
+
+## Configuration
+
+| Variable                    | Default | Meaning                                                                                                                                                 |
+| --------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CORTECS_API_KEY`           | –       | Inference key. Also sent to `/models`, so the catalog is scoped to what the key may use.                                                                |
+| `CORTECS_CURRENCY`          | `USD`   | Currency requested for pricing (`/models?currency=`). Prices are per 1M tokens, matching Pi's cost units. Overridden by `currency` in `config.json`.    |
+| `CORTECS_MAX_OUTPUT_TOKENS` | `32768` | Ceiling for the per-model output limit. Cortecs often reports `max_output_tokens` equal to the whole context window, which is not a usable request cap. |
+
+## Config file
+
+Optional. The extension reads `config.json` from, in order:
+
+1. `<cwd>/.pi/extensions/pi-cortecs/config.json` (project)
+2. `<agent dir>/extensions/pi-cortecs/config.json` (`~/.pi/agent` by default)
+
+The first file found wins. There is no merge. Values override environment variables. The file is
+re-read on every catalog refresh, so edit it and run `/cortecs refresh` (no restart needed); it is
+not re-read per request.
+
+```json
+{
+	"currency": "USD",
+	"eu_native": true,
+	"allow_zero_data_retention": true,
+	"allowed_providers": ["nebius", "google"],
+	"quantizations": ["fp8"]
+}
+```
+
+See [`config.example.json`](./config.example.json).
+
+| Key                         | Type     | Effect                                                                                       |
+| --------------------------- | -------- | -------------------------------------------------------------------------------------------- |
+| `currency`                  | string   | Pricing currency requested from `/models`. Overrides `CORTECS_CURRENCY`.                     |
+| `eu_native`                 | boolean  | Only providers based and regulated in the EU.                                                |
+| `allow_zero_data_retention` | boolean  | Only providers offering zero data retention.                                                 |
+| `allowed_providers`         | string[] | Restrict to models available on at least one listed provider. Sent as repeated query params. |
+| `quantizations`             | string[] | Restrict to endpoints with a matching quantization (`fp8`, `int4`, …).                       |
+
+Filter keys are applied twice: as `GET /models` query parameters, and as fields on every chat
+request body. Listing and routing therefore agree — a `eu_native` catalog cannot silently route
+to a non-EU provider.
+
+A broken config fails closed: unknown keys, wrong types and invalid JSON fail the refresh (reported
+by `/cortecs`) and no catalog request is made, while the last validated config stays in effect.
+
+## Commands
+
+- `/cortecs` — catalog status: model count, pricing currency, effective filters and the
+  config file supplying them, resolved inference-key source (`stored login (auth.json)`,
+  environment, or none), last refresh, last error.
+- `/cortecs models` — the whole catalog as display name next to the id you type.
+  `/model cortecs/…` still takes the id.
+- `/cortecs refresh` — reload `config.json`, refresh the catalog over the network, and persist it.
+
+An unrecognised argument is reported instead of silently showing the status.
+
+## Model names
+
+Cortecs publishes no display name, so the extension derives one from each id (see
+`NAME_WORDS` and `classifyNameToken` in `index.ts`):
+
+```text
+claude-opus4-5                      Claude Opus 4.5
+gpt-4o                              GPT-4o
+gpt-4.1-mini                        GPT 4.1 Mini
+gemini-4-hydrogen                   Gemini 4 Hydrogen
+gemma-4-26b-a4b-it                  Gemma 4 26B A4B
+kimi-k2.6                           Kimi K2.6
+qwen3.8-2.4t-a95b                   Qwen3.8 2.4T A95B
+mistral-small-3.2-24b-instruct-2506 Mistral Small 3.2 24B
+```
+
+Rules: brand casing comes from a vocabulary (`GPT`, `GLM`, `MiniMax`, `Qwen`); `4`+`5` becomes
+`4.5`; parameter sizes stay uppercase (`27B`, `2.4T`, `A22B`); `4o` attaches with a hyphen;
+`instruct`/`it` and trailing release codes (`2506`, `1017`) are dropped. When dropping a code would
+make two models share a name, both keep it: `Mistral Small (2503)` and `Mistral Small (2603)`.
+
+A token the rules cannot classify keeps the raw id rather than a mangled name. Unknown _words_ are
+just capitalized, so a new family stays readable without a vocabulary edit.
+
+The display name is what `/model` shows in its `Model Name:` line and what fuzzy search and
+`--model` match (`--model "opus 4.5"` works). It does not replace the id: Pi labels selector rows
+with the id, and the id is the value sent to `/chat/completions`. Names are re-derived for the
+catalog restored offline, and persisted with it.
+
+`/cortecs models` is the readable listing:
+
+```text
+Cortecs: 106 models
+Claude Opus 4.5                     claude-opus4-5
+GPT-4o                              gpt-4o
+```
+
+## How discovery works
+
+`refreshModels` runs in the two phases Pi prescribes:
+
+1. Offline phase: return the catalog persisted in Pi's model store (works without network).
+2. Network phase: reload `config.json`, fetch `/models` with the configured filters, map it,
+   persist it, and publish it.
+
+Model mapping from `/models`:
+
+- `context_size` → `contextWindow`; `max_output_tokens` → `maxTokens`, clamped to the context
+  window and `CORTECS_MAX_OUTPUT_TOKENS`.
+- `input_modalities` → `input` (`text`, plus `image` when declared). Models without `text` in
+  `output_modalities` are skipped.
+- `supported_features` containing `reasoning` → `reasoning: true`.
+- `pricing.input_token` / `output_token` / `cache_read_cost` / `cache_write_cost` → `cost`.
+- `id` → `name`, derived by the display-name rules above; Cortecs publishes no name of its own.
+
+Request compatibility is pinned to what Cortecs documents for `/chat/completions`: `max_tokens`
+(not `max_completion_tokens`), no `developer` role, no `store`, and no `reasoning_effort`.
+
+Streaming is delegated to Pi's OpenAI-completions implementation; the extension only wraps
+`onPayload` to add the configured filters, and chains any handler that was already installed.
+
+## Known limitations
+
+- **Thinking levels do not change the request.** `/chat/completions` exposes no reasoning-effort
+  or thinking-budget parameter, so Pi sends none. Models reported as reasoning-capable still
+  stream `reasoning_content`, which Pi displays.
+- **The first catalog needs a network refresh.** Interactive startup refreshes and persists the
+  catalog. `pi --list-models` and print mode (`pi -p`) restore the persisted catalog only, so run
+  Pi once interactively (or `/cortecs refresh`) before relying on those modes.
+  `pi update --models` does not cover extension providers.
+- **A missing `CORTECS_API_KEY` surfaces as a refresh warning** ("Could not refresh cortecs"),
+  because the provider stays registered but unconfigured.
+
+## Layout
+
+```text
+pi-cortecs/
+├── package.json         # pi manifest: extensions: ["./index.ts"], pi-package keyword
+├── index.ts             # the provider extension
+├── config.example.json  # copy to .pi/extensions/pi-cortecs/config.json
+├── LICENSE              # MIT
+├── test.ts              # dependency-free suite (node test.ts)
+├── test-host-stub.ts    # stands in for Pi's host packages during tests
+├── eslint.config.js     # ESLint flat config (type-aware)
+├── .prettierrc.json     # Prettier config
+├── .husky/pre-commit    # lint-staged hook
+├── release-please-config.json    # conventional-commit release automation
+├── .release-please-manifest.json # last released version per package
+├── .github/workflows/   # ci.yml: checks; release.yml: release PR + npm publish
+└── tsconfig.json        # typecheck configuration
+```
+
+## Development
+
+```bash
+npm install         # devDependencies: TypeScript, ESLint, Prettier, husky, lint-staged
+npm test            # or node test.ts — run the suite on its own
+npm run check       # typecheck + lint + format:check + test, as CI runs them
+```
+
+The suite drives the extension factory through a stub `pi`, maps Pi's host packages to
+`test-host-stub.ts`, and replaces `fetch` with canned Cortecs responses. It covers catalog
+mapping, config discovery and validation, request-body filters, persistence, abort and error
+paths without a network or an API key. Display names have their own cases: one per prettifier
+rule, the unparseable-token fallback, collision handling, re-prettified restore, and the
+`/cortecs models` table.
+
+`npm run typecheck` needs the peer packages resolvable, and `npm run lint` resolves types through
+the same tsconfig (type-aware rules, so `@typescript-eslint/*` checks run against real types):
+
+```bash
+npm install --no-save @earendil-works/pi-coding-agent @earendil-works/pi-ai
+npm run typecheck
+```
+
+Do not add the host packages to `dependencies`: Pi supplies them, and a physical copy can bypass
+its module mapping.
+
+### Linting and formatting
+
+ESLint runs typescript-eslint's `recommendedTypeChecked` and `stylisticTypeChecked` presets — the
+async-heavy provider code is why type information is enabled (`no-floating-promises`,
+`await-thenable`, unsafe-`any` checks). `test.ts` and `test-host-stub.ts` switch off
+`require-await`: test doubles must present the host's async signatures even when a stub has
+nothing to await.
+
+Prettier owns formatting and ESLint does not: `eslint-config-prettier` turns off every rule they
+would disagree on, so the two never fight over the same line. Style is tabs, double quotes, 120
+columns, semicolons — the style the code was already written in.
+
+```bash
+npm run lint          # eslint .
+npm run lint:fix      # eslint . --fix
+npm run format        # prettier --write .
+npm run format:check  # prettier --check .
+```
+
+A `pre-commit` hook (husky + lint-staged) formats staged files and lints staged TypeScript before
+the commit lands; `npm install` installs it through the `prepare` script. CI runs the same checks
+on Node 24 and 26 for every push to `master` and every pull request.
+
+## Publishing
+
+Everything the [package docs](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/packages.md)
+require is in place:
+
+- `pi.extensions` manifest, `pi-package` keyword (gallery eligibility), `CHANGELOG.md` with a
+  `## [0.1.0]` heading that matches `version`.
+- Host packages declared in `peerDependencies` with `"*"` and absent from `dependencies`.
+- `license`, `author`, `repository`, `homepage`, `bugs` and a `LICENSE` file; `files` ships
+  `index.ts`, `README.md`, `CHANGELOG.md`, `LICENSE` and `config.example.json`.
+
+To cut a release:
+
+```bash
+npm login                  # once per machine; needs publish rights on the @rrgarcia scope
+npm pack --dry-run         # confirm the tarball contents
+npm publish
+```
+
+A scoped package is private by default; `publishConfig.access: "public"` in `package.json` keeps
+it public without `--access public`, and `prepublishOnly` runs `npm run check` first. Verify an
+install with `pi install npm:@rrgarcia/pi-cortecs`.
+
+### Automated releases
+
+Releases are cut by [release-please](https://github.com/googleapis/release-please) from
+conventional commits. Every push to `master` either opens or updates a release PR that bumps
+`package.json` and `package-lock.json` and writes the `CHANGELOG.md` entry; merging that PR tags
+the commit, and `.github/workflows/release.yml` then publishes the tag to npm from GitHub Actions
+with OIDC [trusted publishing](https://docs.npmjs.com/trusted-publishers) — no npm token in the
+repository, and every tarball carries a provenance attestation.
+
+Commit messages are the version input: `feat:` bumps the minor, `fix:`/`perf:` the patch, and
+`feat!:`/`BREAKING CHANGE:` the minor while below 1.0.0 (`bump-minor-pre-major` in
+`release-please-config.json`). `docs:`, `chore:`, `refactor:`, `test:`, `ci:` are left out of the
+changelog and do not trigger a release on their own.
+
+One-time setup, npm side — npmjs.com → the package → Settings → Trusted publishing, GitHub
+Actions:
+
+- repository `RubenRibGarcia/pi-cortecs`, workflow filename `release.yml`, no environment.
+- tick **Allow npm publish**. Trusted publishers created after 3 September 2026 default to staged
+  publishing only, and a plain `npm publish` fails until direct publishing is allowed.
+
+One-time setup, GitHub side — Settings → Actions → General: allow GitHub Actions to create and
+approve pull requests, otherwise release-please cannot open its release PR. Provenance needs a
+public repository; a private one publishes without an attestation.
+
+The publish job runs the full `npm run check`, refuses a tag that disagrees with
+`package.json`'s version, and inspects `npm pack --dry-run` for the five files `files` promises
+before publishing. To rehearse a release without publishing, run the **Release** workflow from the
+Actions tab with `dry_run` left on; uncheck it and pass an explicit `tag` to publish by hand.
+
+## License
+
+[MIT](./LICENSE) © Ruben Ribeiro Garcia

@@ -1,0 +1,137 @@
+name: Release
+
+# Release-please opens a release PR from conventional commits.
+# Merging it tags the commit, and this workflow publishes that tag.
+# npm's trusted publisher must name this file: release.yml.
+# Publishing happens in this same run on purpose: a release created with
+# GITHUB_TOKEN triggers no other workflow, and npm checks the entry file.
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to publish (must match package.json version)
+        required: false
+        type: string
+      dry_run:
+        description: Verify everything and stop short of publishing
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    name: Propose or cut release
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      released: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - uses: googleapis/release-please-action@v5
+        id: release
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  publish:
+    name: Publish to npm
+    needs: release-please
+    if: >-
+      always() && (needs.release-please.outputs.released == 'true' ||
+      github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # OIDC for npm trusted publishing, no token secret
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag ||
+            needs.release-please.outputs.tag ||
+            github.ref }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false # never cache a release build
+
+      - name: Ensure npm supports trusted publishing
+        run: |
+          npm install -g npm@^11.5.1
+          npm --version
+
+      - name: Verify tag matches package.json
+        env:
+          RELEASE_TAG: ${{ inputs.tag || needs.release-please.outputs.tag }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          echo "package.json: $version  tag: ${RELEASE_TAG:-<none>}"
+          if [ -n "$RELEASE_TAG" ] &&
+             [ "$RELEASE_TAG" != "v$version" ] &&
+             [ "$RELEASE_TAG" != "$version" ]; then
+            echo "::error::tag $RELEASE_TAG does not match $version"
+            exit 1
+          fi
+
+      - run: npm ci
+      - run: npm run check
+
+      - name: Inspect the tarball
+        run: |
+          npm pack --dry-run --json > "$RUNNER_TEMP/pack.json"
+          node -e '
+            const [tarball] = require(`${process.env.RUNNER_TEMP}/pack.json`);
+            const shipped = tarball.files.map((file) => file.path);
+            const required = [
+              "index.ts",
+              "README.md",
+              "CHANGELOG.md",
+              "LICENSE",
+              "config.example.json",
+              "package.json",
+            ];
+            const missing = required.filter((n) => !shipped.includes(n));
+            const stray = shipped.filter((n) => !required.includes(n));
+            if (missing.length) throw new Error(`missing: ${missing}`);
+            if (stray.length) throw new Error(`stray: ${stray}`);
+            const size = (tarball.size / 1024).toFixed(1);
+            console.log(`${tarball.filename} — ${shipped.length} files`);
+            console.log(`${size} kB`);
+          '
+
+      - name: Publish (dry run)
+        if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+        run: npm publish --dry-run
+
+      - name: Publish
+        if: github.event_name != 'workflow_dispatch' || !inputs.dry_run
+        run: npm publish --provenance
+
+      - name: Summary
+        if: success()
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          echo "### @rrgarcia/pi-cortecs $version" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Dry run: tarball verified, nothing published." \
+              >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          printf 'Published: https://www.npmjs.com/package/%s/v/%s\n' \
+            "@rrgarcia/pi-cortecs" "$version" >> "$GITHUB_STEP_SUMMARY"
