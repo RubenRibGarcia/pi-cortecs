@@ -182,8 +182,9 @@ pi-cortecs/
 ├── .prettierrc.json     # Prettier config
 ├── .husky/pre-commit    # lint-staged hook
 ├── cliff.toml           # changelog rules: conventional commits → release notes
+├── codecov.yml          # coverage statuses: project 90%, patch 80%
 ├── mise.toml            # git-cliff pin, the version release.yml installs
-├── .github/workflows/   # ci.yml: checks; release.yml: release dispatch + npm publish
+├── .github/workflows/   # ci.yml: checks + coverage upload; release.yml: release dispatch + npm publish
 └── tsconfig.json        # typecheck configuration
 ```
 
@@ -192,6 +193,7 @@ pi-cortecs/
 ```bash
 npm install         # devDependencies: TypeScript, ESLint, Prettier, husky, lint-staged
 npm test            # or node test.ts — run the suite on its own
+npm run test:coverage  # the same suite under Node's V8 coverage, writes coverage/lcov.info
 npm run check       # typecheck + lint + format:check + test, as CI runs them
 ```
 
@@ -212,6 +214,33 @@ npm run typecheck
 
 Do not add the host packages to `dependencies`: Pi supplies them, and a physical copy can bypass
 its module mapping.
+
+### Code coverage
+
+`npm run test:coverage` runs the same suite under Node's built-in V8 coverage — no coverage
+dependency — and writes `coverage/lcov.info` (gitignored) plus a summary table. It goes through
+`node --test`, so the suite's own exit status still decides the run: a failing test fails the
+command.
+
+```text
+index.ts | 97.13 | 82.71 | 97.83 | 348 407-408 423 ...
+all files | 97.13 | 82.71 | 97.83 |
+```
+
+Only files the suite imports are instrumented, so the report is `index.ts` — the shipped
+extension — and not the suite that measures it.
+
+CI runs that command on **every matrix leg**, so the report reflects the Node version that ran
+the tests, then a separate `coverage` job downloads both reports, joins them with
+`lcov --add-tracefile` and uploads the single merged file to [Codecov](https://codecov.io).
+Joining rather than uploading twice is what keeps one report per commit: Codecov would otherwise
+see two flag sets for the same source. The join job needs every leg, so a report is never built
+from a partial matrix.
+
+[`codecov.yml`](./codecov.yml) is what makes it a gate: the project target is 90% with a 2%
+threshold, patch coverage on a pull request is 80%. The repository is private, so the upload needs
+the `CODECOV_TOKEN` secret — Codecov's tokenless upload only covers public repositories, and a
+missing token fails the job instead of passing quietly.
 
 ### Linting and formatting
 

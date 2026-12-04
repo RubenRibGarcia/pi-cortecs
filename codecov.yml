@@ -1,0 +1,37 @@
+# Codecov configuration.
+#
+# CI measures coverage with Node's built-in V8 coverage (`npm run test:coverage`, which writes
+# coverage/lcov.info) and uploads it from the Node 24 matrix leg only, so a commit gets exactly
+# one report rather than two merged flag sets. Only files the suite imports are instrumented, so
+# the report is `index.ts` — the shipped extension — and not the suite itself.
+#
+# A pull request fails on the statuses below, not on the PR comment: `require_changes` keeps
+# Codecov quiet unless coverage actually moved.
+
+codecov:
+  require_ci_to_pass: true
+
+coverage:
+  precision: 2
+  round: down
+  range: "80...100"
+
+  status:
+    project:
+      default:
+        target: 90%
+        threshold: 2%
+        if_ci_failed: error
+    patch:
+      default:
+        target: 80%
+        threshold: 5%
+
+ignore:
+  - "test.ts"
+  - "test-host-stub.ts"
+  - "coverage/**"
+
+comment:
+  layout: "reach, diff, flags, files"
+  require_changes: true

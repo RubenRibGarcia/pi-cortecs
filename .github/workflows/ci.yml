@@ -19,6 +19,10 @@ jobs:
         node: ["24.x", "26.x"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The job only reads the tree; nothing here pushes, and an uploaded artifact must not
+          # carry the workflow's credential (zizmor:artipacked).
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ matrix.node }}
@@ -27,4 +31,51 @@ jobs:
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run format:check
-      - run: npm test
+      # Every leg measures coverage with its own Node version; the merge job below joins the
+      # reports into one upload. A leg that fails its tests uploads nothing, and the merge job
+      # needs every leg, so a report is never built from a partial matrix.
+      - name: Test with coverage
+        run: npm run test:coverage
+      - name: Upload coverage report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-${{ matrix.node }}
+          path: coverage/lcov.info
+          if-no-files-found: error
+          retention-days: 1
+
+  coverage:
+    name: Merge coverage and upload to Codecov
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Reads git metadata only — no credential to leave behind in the workspace.
+          persist-credentials: false
+      # Each artifact lands in a directory named after it: reports/coverage-24.x/lcov.info etc.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: coverage-*
+          path: reports
+      # lcov joins the two reports (union of DA/FNDA/BRDA records per source file) instead of
+      # letting Codecov treat the two Node versions as separate flag sets: one report per commit.
+      - name: Merge the per-version reports
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends lcov
+          mkdir -p merged
+          lcov --add-tracefile reports/coverage-24.x/lcov.info \
+               --add-tracefile reports/coverage-26.x/lcov.info \
+               --output-file merged/lcov.info
+          # The summary goes in the job log; the thresholds themselves live in codecov.yml.
+          grep -E '^(SF|LF|LH):' merged/lcov.info
+      # The repository is private, which is why this needs a token: Codecov's tokenless upload
+      # covers public repositories, and a missing CODECOV_TOKEN fails the job by design.
+      - name: Upload to Codecov
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: ./merged/lcov.info
+          flags: unittests
+          fail_ci_if_error: true
+          token: ${{ secrets.CODECOV_TOKEN }}

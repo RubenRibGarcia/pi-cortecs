@@ -119,10 +119,11 @@ pi-cortecs/
 ├── .prettierrc.json     # tabs, double quotes, 120 cols, semicolons
 ├── .husky/pre-commit    # lint-staged: prettier + eslint on staged files
 ├── cliff.toml           # conventional commits → release notes
+├── codecov.yml          # coverage gates: project 90% (2% threshold), patch 80%
 ├── mise.toml            # git-cliff pin, same version release.yml installs
 ├── LICENSE              # MIT
 └── .github/workflows/
-    ├── ci.yml           # Node 24.x + 26.x: typecheck, lint, format:check, test
+    ├── ci.yml           # matrix: coverage per Node version; then merge job: lcov join + Codecov
     └── release.yml      # dispatch-driven release: notes, tarball check, publish, tag
 ```
 
@@ -136,11 +137,13 @@ runtime, and no runtime dependency.
 ```bash
 npm install          # also installs the husky pre-commit hook (prepare script)
 npm test             # node test.ts — the suite on its own
+npm run test:coverage # the same suite under Node's V8 coverage → coverage/lcov.info
 npm run check        # typecheck + lint + format:check + test, exactly what CI runs
 ```
 
 `npm run check` is the definition of green. Run it before claiming anything works; `npm test`
-alone does not cover types, unused code or formatting.
+alone does not cover types, unused code or formatting. `npm run check` does **not** measure
+coverage — that is CI's job, and duplicating it locally only slows the loop down.
 
 `npm run typecheck` and `npm run lint` need the host packages resolvable and they are **not**
 installed by default (they are peers, not devDependencies):
@@ -201,6 +204,50 @@ Conventions: test names are plain sentences describing behaviour (`"keeps the re
 names would collide"`), assertions use `node:assert/strict`, and a new behaviour needs a test that
 would fail without it — especially for the naming rules and the fail-closed config paths, which
 are the two places where "looks fine" and "is correct" diverge.
+
+### Code coverage
+
+Coverage uses **Node's built-in V8 coverage** — no `c8`, no Istanbul, no coverage devDependency —
+via `npm run test:coverage`, which is `node --test --experimental-test-coverage` with two
+reporters: `lcov` into `coverage/lcov.info` (gitignored, what CI uploads) and `spec` to stdout
+(the summary table).
+
+Facts worth keeping in mind before changing that script:
+
+- The runner is hand-rolled, so `node --test` runs `test.ts` as one test file and the suite's own
+  `process.exit(1)` is what decides the run — verified: a failing suite exits `1`, a passing one
+  `0`. Do not replace the custom runner with `node:test` just to get coverage.
+- Node does **not** create the report's directory: a missing `coverage/` fails with `ENOENT`
+  (exit 7). That is why the script `mkdir`s it first (through `node -e`, so it stays portable).
+- Only files the suite imports are instrumented, so the report is `index.ts` alone. `test.ts` and
+  `test-host-stub.ts` stay out of it — they are also in `codecov.yml`'s `ignore` list as a
+  backstop.
+- Baseline when this was added: **97.13% lines, 82.71% branches, 97.83% functions.** Branch
+  coverage is the number that has room; a change that lowers it needs a test, not a threshold
+  tweak.
+
+CI runs `npm run test:coverage` on **every matrix leg**, so each report reflects the Node version
+that ran the tests. A separate `coverage` job (`needs: check`) then downloads both artifacts,
+merges them with `lcov --add-tracefile` (installed from apt in that job only) and uploads the one
+merged file to Codecov with `flags: unittests`.
+
+That split is deliberate and belongs to the user-facing design, not just CI plumbing:
+
+- **Join, don't upload twice.** Two uploads under the same flag make Codecov treat the two Node
+  versions as separate coverage sets for the same source file. The join job produces one report
+  per commit.
+- **`needs: check` covers the whole matrix**, so a red leg means no merge and no upload — a
+  report is never built from a partial matrix.
+- **The merge job uploads only.** The 90%/80% thresholds live in `codecov.yml` and nowhere else;
+  duplicating them in shell would give two places to keep in sync.
+- Artifact names are `coverage-<node>` (`coverage-24.x`), retained for a day, and
+  `if-no-files-found: error` means a missing report fails the leg instead of silently shrinking
+  the merged file.
+
+`codecov.yml` is the gate: project target 90% with a 2% threshold, patch target 80%. The
+repository is **private**, so the upload needs the `CODECOV_TOKEN` repository secret (Codecov's
+tokenless upload is public-repos only) and `fail_ci_if_error: true` means a missing or expired
+token fails CI rather than passing silently.
 
 ## Conventions
 
@@ -330,6 +377,9 @@ publishing only and a plain `npm publish` fails until direct publishing is allow
 ## Guardrails
 
 - **Never commit `CHANGELOG.md` or `release-notes.md`** — both are gitignored release artifacts.
+- **Never commit `coverage/`** — it is a local artifact, regenerated by `npm run test:coverage`.
+- **Never add `codecov.yml` to `files` in `package.json`.** The release tarball must stay exactly
+  the six files its inspection step requires; shipping the coverage config would fail the release.
 - **Never hand-edit the tarball file list.** `files` in `package.json` and the required list in
   `release.yml` must agree; change both or neither.
 - **Never move the host packages into `dependencies`**, and never vendor them.
@@ -342,5 +392,8 @@ publishing only and a plain `npm publish` fails until direct publishing is allow
 - Don't reformat, reorder or "tidy" `index.ts` sections as a drive-by; the file's shape is
   load-bearing for review.
 - Don't add a test framework, a bundler, or a build step without being asked.
+- Don't swap the coverage producer (Node's built-in V8 coverage) for `c8`, Istanbul or a
+  `node:test` migration without being asked; the zero-dependency suite is the point.
+- Don't lower a `codecov.yml` target to make a red check green. Add the test the change lacks.
 - `master` is the integration branch and the release prerequisite. Don't rewrite its history, and
   don't force-push it.
