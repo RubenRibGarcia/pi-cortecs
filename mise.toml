@@ -1,0 +1,5 @@
+[tools]
+# Renders the changelog from conventional commits (cliff.toml). Pinned to the same version
+# .github/workflows/release.yml installs, so `npm run release:notes -- vX.Y.Z` reproduces a
+# release body byte for byte.
+git-cliff = "2.14.2"
