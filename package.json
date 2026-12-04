@@ -49,6 +49,7 @@
 		"format": "prettier --write .",
 		"format:check": "prettier --check .",
 		"check": "npm run typecheck && npm run lint && npm run format:check && npm test",
+		"release:notes": "git cliff --config cliff.toml --unreleased --strip all --tag",
 		"prepublishOnly": "npm run check",
 		"prepare": "husky"
 	},

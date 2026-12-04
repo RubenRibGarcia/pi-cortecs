@@ -181,9 +181,9 @@ pi-cortecs/
 ├── eslint.config.js     # ESLint flat config (type-aware)
 ├── .prettierrc.json     # Prettier config
 ├── .husky/pre-commit    # lint-staged hook
-├── release-please-config.json    # conventional-commit release automation
-├── .release-please-manifest.json # last released version per package
-├── .github/workflows/   # ci.yml: checks; release.yml: release PR + npm publish
+├── cliff.toml           # changelog rules: conventional commits → release notes
+├── mise.toml            # git-cliff pin, the version release.yml installs
+├── .github/workflows/   # ci.yml: checks; release.yml: release dispatch + npm publish
 └── tsconfig.json        # typecheck configuration
 ```
 
@@ -241,37 +241,47 @@ on Node 24 and 26 for every push to `master` and every pull request.
 Everything the [package docs](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/packages.md)
 require is in place:
 
-- `pi.extensions` manifest, `pi-package` keyword (gallery eligibility), `CHANGELOG.md` with a
-  `## [0.1.0]` heading that matches `version`.
+- `pi.extensions` manifest, `pi-package` keyword (gallery eligibility), and a `CHANGELOG.md` in the
+  tarball whose `## [X.Y.Z]` heading matches `version` — generated from the release notes at
+  publish time, not committed (see [Releases](#releases)).
 - Host packages declared in `peerDependencies` with `"*"` and absent from `dependencies`.
 - `license`, `author`, `repository`, `homepage`, `bugs` and a `LICENSE` file; `files` ships
   `index.ts`, `README.md`, `CHANGELOG.md`, `LICENSE` and `config.example.json`.
 
-To cut a release:
+To cut a release, dispatch the **Release** workflow — see [Releases](#releases). A hand-run
+`npm login && npm pack --dry-run && npm publish` still works and applies the same `files` list and
+`prepublishOnly` check, but it skips the tag and the GitHub release, leaving the registry and the
+changelog disagreeing. A scoped package is private by default; `publishConfig.access: "public"` in
+`package.json` keeps it public without `--access public`. Verify an install with
+`pi install npm:@rrgarcia/pi-cortecs`.
+
+### Releases
+
+A release is one dispatch of `.github/workflows/release.yml` — Actions → **Release** → _Run
+workflow_, with `version: X.Y.Z` (no leading `v`). It refuses to run unless `HEAD` is
+`origin/master`, `package.json` already says `X.Y.Z`, and the newest **CI** run succeeded for
+exactly that commit. It then renders the notes from conventional commits with
+[git-cliff](https://git-cliff.org) (`cliff.toml`), writes the tarball's `CHANGELOG.md`, publishes
+to npm with OIDC [trusted publishing](https://docs.npmjs.com/trusted-publishers) — no npm token in
+the repository, and every tarball carries a provenance attestation — and finally creates the
+annotated tag `vX.Y.Z` and the GitHub release with those notes as its body.
+
+Bump the version in a commit on `master` first (`package.json` and `package-lock.json`) and let CI
+go green: the dispatch validates, it never writes to the branch.
 
 ```bash
-npm login                  # once per machine; needs publish rights on the @rrgarcia scope
-npm pack --dry-run         # confirm the tarball contents
-npm publish
+gh workflow run release.yml --ref master -f version=0.2.0 -f dry_run=true
+npm run release:notes -- v0.2.0    # the same notes locally; git-cliff is pinned in mise.toml
 ```
 
-A scoped package is private by default; `publishConfig.access: "public"` in `package.json` keeps
-it public without `--access public`, and `prepublishOnly` runs `npm run check` first. Verify an
-install with `pi install npm:@rrgarcia/pi-cortecs`.
+`dry_run` defaults to on and stops before the tag: notes rendered, tarball inspected, nothing
+published. Uncheck it, or pass `-f dry_run=false`, to release.
 
-### Automated releases
-
-Releases are cut by [release-please](https://github.com/googleapis/release-please) from
-conventional commits. Every push to `master` either opens or updates a release PR that bumps
-`package.json` and `package-lock.json` and writes the `CHANGELOG.md` entry; merging that PR tags
-the commit, and `.github/workflows/release.yml` then publishes the tag to npm from GitHub Actions
-with OIDC [trusted publishing](https://docs.npmjs.com/trusted-publishers) — no npm token in the
-repository, and every tarball carries a provenance attestation.
-
-Commit messages are the version input: `feat:` bumps the minor, `fix:`/`perf:` the patch, and
-`feat!:`/`BREAKING CHANGE:` the minor while below 1.0.0 (`bump-minor-pre-major` in
-`release-please-config.json`). `docs:`, `chore:`, `refactor:`, `test:`, `ci:` are left out of the
-changelog and do not trigger a release on their own.
+GitHub Releases is the changelog's single source of truth: a commit that ships a user-visible
+change must be `feat:`, `fix:`, `perf:`, `refactor:` or `revert:` — `docs:`, `test:`, `ci:`,
+`build:`, `chore:` and `style:` never reach a release. Correct published notes with
+`gh release edit vX.Y.Z --notes-file <file>`; there is no changelog file in the repository to keep
+in step.
 
 One-time setup, npm side — npmjs.com → the package → Settings → Trusted publishing, GitHub
 Actions:
@@ -280,14 +290,13 @@ Actions:
 - tick **Allow npm publish**. Trusted publishers created after 3 September 2026 default to staged
   publishing only, and a plain `npm publish` fails until direct publishing is allowed.
 
-One-time setup, GitHub side — Settings → Actions → General: allow GitHub Actions to create and
-approve pull requests, otherwise release-please cannot open its release PR. Provenance needs a
-public repository; a private one publishes without an attestation.
+One-time setup, GitHub side: nothing. `contents: write` on the release job covers the tag and the
+release, and with no release PR there is no Actions-created pull request to allow. Provenance
+needs a public repository; a private one publishes without an attestation.
 
-The publish job runs the full `npm run check`, refuses a tag that disagrees with
-`package.json`'s version, and inspects `npm pack --dry-run` for the five files `files` promises
-before publishing. To rehearse a release without publishing, run the **Release** workflow from the
-Actions tab with `dry_run` left on; uncheck it and pass an explicit `tag` to publish by hand.
+The release job refuses a version that disagrees with `package.json`, inspects `npm pack --dry-run`
+for the six files `files` promises, and skips publishing when that version is already on the
+registry — so a retry after a half-finished run finishes instead of failing.
 
 ## License
 
