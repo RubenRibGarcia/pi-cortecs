@@ -69,13 +69,16 @@ not re-read per request.
 
 See [`config.example.json`](./config.example.json).
 
-| Key                         | Type     | Effect                                                                                       |
-| --------------------------- | -------- | -------------------------------------------------------------------------------------------- |
-| `currency`                  | string   | Pricing currency requested from `/models`. Overrides `CORTECS_CURRENCY`.                     |
-| `eu_native`                 | boolean  | Only providers based and regulated in the EU.                                                |
-| `allow_zero_data_retention` | boolean  | Only providers offering zero data retention.                                                 |
-| `allowed_providers`         | string[] | Restrict to models available on at least one listed provider. Sent as repeated query params. |
-| `quantizations`             | string[] | Restrict to endpoints with a matching quantization (`fp8`, `int4`, …).                       |
+| Key                         | Type     | Default                            | Effect                                                                                       |
+| --------------------------- | -------- | ---------------------------------- | -------------------------------------------------------------------------------------------- |
+| `currency`                  | string   | `CORTECS_CURRENCY`, else `USD`     | Pricing currency requested from `/models`. Overrides `CORTECS_CURRENCY`.                     |
+| `eu_native`                 | boolean  | unset — filter not sent            | Only providers based and regulated in the EU.                                                |
+| `allow_zero_data_retention` | boolean  | unset — filter not sent            | Only providers offering zero data retention.                                                 |
+| `allowed_providers`         | string[] | `[]` — no provider restriction     | Restrict to models available on at least one listed provider. Sent as repeated query params. |
+| `quantizations`             | string[] | `[]` — no quantization restriction | Restrict to endpoints with a matching quantization (`fp8`, `int4`, …).                       |
+
+A key left out is not sent at all, so the default is whatever Cortecs does when the parameter is
+absent — the extension only falls back itself for `currency`.
 
 Filter keys are applied twice: as `GET /models` query parameters, and as fields on every chat
 request body. Listing and routing therefore agree — a `eu_native` catalog cannot silently route
