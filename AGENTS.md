@@ -124,7 +124,7 @@ pi-cortecs/
 ├── LICENSE              # MIT
 └── .github/workflows/
     ├── ci.yml           # matrix: coverage per Node version; then merge job: lcov join + Codecov
-    └── release.yml      # dispatch-driven release: notes, tarball check, publish, tag
+    └── release.yml      # dispatch-driven release: notes, tarball check, tag, stage
 ```
 
 There is no `src/`, no build step, and no bundler: Pi executes `index.ts` directly through Node's
@@ -330,7 +330,7 @@ Breaking changes take `!` after the type/scope, or a `BREAKING CHANGE:` footer.
 
 A release is **one dispatch of `.github/workflows/release.yml`** — Actions → **Release** → _Run
 workflow_ with `version: X.Y.Z` (no leading `v`). It is the only supported path; a hand-run
-`npm publish` skips the tag and the GitHub release and leaves the registry and the changelog
+`npm stage publish` skips the tag and the GitHub release and leaves the registry and the changelog
 disagreeing.
 
 Steps, in the order the workflow runs them:
@@ -346,18 +346,26 @@ Steps, in the order the workflow runs them:
 5. **Inspect the tarball** — `npm pack --dry-run --json` must ship exactly `index.ts`,
    `README.md`, `CHANGELOG.md`, `LICENSE`, `config.example.json`, `package.json`: no file missing,
    no stray file. Changing `files` in `package.json` means updating that list in the workflow too.
-6. **Skip publishing if the version is already on the registry** — a retry after a half-finished
-   run finishes instead of failing.
-7. **Tag `vX.Y.Z`** — before publishing on purpose: a repository rule can refuse the tag (the
-   repo's `releases` ruleset requires signed tags) and a refusal must not leave a published
-   package with no tag behind it.
-8. **Publish** to npm with OIDC trusted publishing (`npm publish --provenance`) — no npm token in
-   the repository, every tarball carries a provenance attestation.
-9. **Create the GitHub release** with the rendered notes as its body, marked pre-release when the
-   version has a `-` suffix.
+6. **Skip staging if the version is already on the registry** — only an approved version is
+   visible to `npm view`, so this covers the retry that follows an approval. A staged-but-
+   unapproved version is invisible to CI (`npm stage list` needs interactive auth), so that retry
+   fails on npm's own "already staged" error instead.
+7. **Tag `vX.Y.Z`** — before staging on purpose: a repository rule can refuse the tag (the
+   repo's `releases` ruleset requires signed tags) and a refusal must not leave a tagless version
+   waiting for approval in the staging area.
+8. **Stage** the package with OIDC trusted publishing (`npm stage publish --provenance`) — no npm
+   token in the repository, every tarball carries a provenance attestation.
+9. **Create the GitHub release** with the rendered notes plus a "staged, not yet live" footer as
+   its body, marked pre-release when the version has a `-` suffix.
+
+**Staging is not publishing.** Approval requires proof of presence (2FA), which an OIDC token
+cannot provide, so the run ends with the version in npm's staging area and a maintainer finishes
+it: `npm stage list` → `npm stage approve <stage-id>` (or npmjs.com → Staged Packages). Nothing is
+installable before that, which is why the release body says so. No workflow can observe the
+approval — the note stays until `gh release edit` corrects it.
 
 `dry_run` defaults to **on** and stops before the tag: notes rendered, tarball inspected, nothing
-published. Preview locally with:
+staged (`npm stage publish --dry-run`). Preview locally with:
 
 ```bash
 gh workflow run release.yml --ref master -f version=0.2.0 -f dry_run=true
@@ -371,10 +379,13 @@ dispatch validates, it never writes to the branch.
 generated at publish time — there is no changelog file in the repository to keep in step. Correct
 published notes with `gh release edit vX.Y.Z --notes-file <file>`, never by editing a file.
 
-One-time npm setup (already done): npmjs.com → the package → Settings → Trusted publishing →
-GitHub Actions, repository `RubenRibGarcia/pi-cortecs`, workflow `release.yml`, no environment,
-**Allow npm publish** ticked. Trusted publishers created after 3 September 2026 default to staged
-publishing only and a plain `npm publish` fails until direct publishing is allowed.
+One-time npm setup: npmjs.com → the package → Settings → Trusted publishing → GitHub Actions,
+repository `RubenRibGarcia/pi-cortecs`, workflow `release.yml`, no environment, **Allow npm
+publish** left unticked (stage-only). `npm stage publish` is always allowed on a trusted publisher
+and direct publishing is the optional extra, so leaving it off is what makes the review step
+enforced rather than procedural. Trusted publishers created after 3 September 2026 default to
+stage-only. Existing connections cannot be edited: to move to stage-only, delete the connection
+and create it again — which is the state this workflow now requires.
 
 ## Guardrails
 
@@ -385,6 +396,9 @@ publishing only and a plain `npm publish` fails until direct publishing is allow
 - **Never hand-edit the tarball file list.** `files` in `package.json` and the required list in
   `release.yml` must agree; change both or neither.
 - **Never move the host packages into `dependencies`**, and never vendor them.
+- **Never switch the release from staged back to direct publishing.** `release.yml` runs
+  `npm stage publish`; `npm publish` removes the maintainer's 2FA review, and ticking **Allow npm
+  publish** on the trusted publisher removes the guarantee that made the review real.
 - **Never weaken `COMPAT`** to send a parameter Cortecs does not document (`max_completion_tokens`,
   `developer`, `store`, `reasoning_effort`).
 - **Never apply a config filter to only one side** — catalog query and chat body must agree.

@@ -2,7 +2,7 @@ name: Release
 
 # A release is a version input, not a merged release PR: this workflow validates the
 # commit, renders the changelog with git-cliff (cliff.toml), creates the annotated tag and
-# the GitHub release, then publishes that tag to npm.
+# the GitHub release, then stages that tag's package on npm.
 #
 # The version is bumped in a commit on master *before* the dispatch (`chore(release): X.Y.Z`
 # touching package.json and package-lock.json); the workflow never writes to the branch, so
@@ -12,13 +12,19 @@ name: Release
 # CHANGELOG.md written from the same notes at publish time — there is no changelog file in
 # the repository, and a correction is `gh release edit`.
 #
-# npm's trusted publisher must name this file: release.yml. Publishing happens in this same
-# run on purpose: artifacts created with GITHUB_TOKEN trigger no other workflow, and npm's
-# trusted publishing checks the entry file.
+# npm's trusted publisher must name this file: release.yml. Staging happens in this same run
+# on purpose: artifacts created with GITHUB_TOKEN trigger no other workflow, and npm's trusted
+# publishing checks the entry file.
 #
-# Order: tag → publish → release. The tag is the step a repository rule can refuse, so it
-# runs before anything becomes public; the release object comes last because it is the
-# record of a finished run.
+# Publishing is **staged**, not direct: `npm stage publish`, never `npm publish`. Approval needs
+# proof of presence (2FA), which an OIDC token cannot provide, so the run ends with the version
+# waiting in npm's staging area and a maintainer finishes it. The trusted publisher should be
+# stage-only; if `npm publish` is still allowed on it, this file's own command is the only thing
+# keeping releases staged.
+#
+# Order: tag → stage → release. The tag is the step a repository rule can refuse, so it runs
+# before anything can be approved out of the staging area; the release object comes last
+# because it is the record of a finished run — and its body says "staged", not "live".
 
 on:
   workflow_dispatch:
@@ -28,7 +34,7 @@ on:
         required: true
         type: string
       dry_run:
-        description: "Render the notes and verify the tarball, but do not tag, publish or release"
+        description: "Render the notes and verify the tarball, but do not tag, stage or release"
         required: false
         type: boolean
         default: true
@@ -159,9 +165,10 @@ jobs:
           } > CHANGELOG.md
           head -3 CHANGELOG.md
 
-      - name: Ensure npm supports trusted publishing
+      - name: Ensure npm supports staged publishing
         run: |
-          npm install -g npm@^11.5.1
+          # `npm stage` needs npm >= 11.15.0 and Node >= 22.14.0; the job runs Node 24.
+          npm install -g npm@^11.15.0
           npm --version
 
       - name: Install dependencies
@@ -194,11 +201,14 @@ jobs:
         id: registry
         run: |
           set -euo pipefail
-          # A retry after a failed release must be able to finish: only the half that is
-          # already done gets skipped.
+          # Only an *approved* version shows up here, so this skip covers the retry that follows
+          # an approval. A version that is staged but not yet approved is invisible to `npm view`
+          # and `npm stage list` needs interactive auth, so CI cannot detect it: that retry fails
+          # on npm's own "already staged" error, and the maintainer approves or rejects the
+          # staged version before re-dispatching.
           if npm view "@rrgarcia/pi-cortecs@$VERSION" version >/dev/null 2>&1; then
             echo "already_published=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::$VERSION is already on the registry; the publish step will be skipped"
+            echo "::notice::$VERSION is already on the registry; the stage step will be skipped"
           else
             echo "already_published=false" >> "$GITHUB_OUTPUT"
           fi
@@ -209,9 +219,9 @@ jobs:
           TAG_EXISTS: ${{ steps.validate.outputs.tag_exists }}
         run: |
           set -euo pipefail
-          # The tag comes before publishing on purpose: a repository rule can refuse it
+          # The tag comes before staging on purpose: a repository rule can refuse it
           # (this repo's `releases` ruleset requires signed tags), and a refusal must not
-          # leave a published package with no tag behind it.
+          # leave a tagless version sitting in npm's staging area waiting for approval.
           if [[ "$TAG_EXISTS" == "true" ]]; then
             echo "$TAG already points at HEAD; nothing to tag"
             exit 0
@@ -221,28 +231,40 @@ jobs:
           git tag -a "$TAG" -m "pi-cortecs $TAG"
           git push origin "$TAG"
 
-      - name: Publish (dry run)
+      - name: Stage the package (dry run)
         if: ${{ inputs.dry_run }}
-        run: npm publish --dry-run
+        run: npm stage publish --dry-run
 
-      - name: Publish
+      - name: Stage the package
         if: ${{ !inputs.dry_run && steps.registry.outputs.already_published != 'true' }}
-        run: npm publish --provenance
+        run: npm stage publish --provenance
 
       - name: Publish the release
         if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ALREADY_PUBLISHED: ${{ steps.registry.outputs.already_published }}
         run: |
           set -euo pipefail
-          # Last, because the release is the "this is done" marker and the notes' home.
+          # Last, because the release is the notes' home and the record of the run.
           # The tag already exists (`--verify-tag`), so this creates no ref.
+          body="$RUNNER_TEMP/release-body.md"
+          cat release-notes.md > "$body"
+          # The body carries the npm state: a staged version is not installable yet, and "the
+          # release exists" must never be read as "it is on the registry".
+          if [[ "$ALREADY_PUBLISHED" == "true" ]]; then
+            printf '\n---\n\n`@rrgarcia/pi-cortecs@%s` was already on the npm registry.\n' \
+              "$VERSION" >> "$body"
+          else
+            printf '\n---\n\n> **Staged, not yet live.** `@rrgarcia/pi-cortecs@%s` is waiting in the npm\n> staging area for a maintainer to approve it with 2FA (`npm stage approve <stage-id>`,\n> or npmjs.com → Staged Packages). It is not installable until then.\n' \
+              "$VERSION" >> "$body"
+          fi
           flags=()
           if [[ "$VERSION" == *-* ]]; then
             flags+=(--prerelease)
           fi
           gh release create "$TAG" --title "$TAG" --verify-tag \
-            --notes-file release-notes.md "${flags[@]}"
+            --notes-file "$body" "${flags[@]}"
 
       - name: Summary
         if: success()
@@ -252,15 +274,15 @@ jobs:
         run: |
           echo "### @rrgarcia/pi-cortecs $VERSION" >> "$GITHUB_STEP_SUMMARY"
           if [ "$DRY_RUN" = "true" ]; then
-            echo "Dry run: notes rendered, tarball verified, nothing tagged or published." \
+            echo "Dry run: notes rendered, tarball verified, nothing tagged or staged." \
               >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           if [ "$ALREADY_PUBLISHED" = "true" ]; then
-            echo "npm: $VERSION was already published (skipped)." >> "$GITHUB_STEP_SUMMARY"
+            echo "npm: $VERSION was already published (stage step skipped)." >> "$GITHUB_STEP_SUMMARY"
           else
-            printf 'npm: https://www.npmjs.com/package/%s/v/%s\n' \
-              "@rrgarcia/pi-cortecs" "$VERSION" >> "$GITHUB_STEP_SUMMARY"
+            printf 'npm: %s is **staged**, not live — approve it with 2FA: `npm stage list`, then `npm stage approve <stage-id>` (or npmjs.com → Staged Packages).\n' \
+              "$VERSION" >> "$GITHUB_STEP_SUMMARY"
           fi
           printf 'Release: https://github.com/RubenRibGarcia/pi-cortecs/releases/tag/%s\n' \
             "$TAG" >> "$GITHUB_STEP_SUMMARY"

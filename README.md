@@ -187,7 +187,7 @@ pi-cortecs/
 ├── cliff.toml           # changelog rules: conventional commits → release notes
 ├── codecov.yml          # coverage statuses: project 90%, patch 80%
 ├── mise.toml            # git-cliff pin, the version release.yml installs
-├── .github/workflows/   # ci.yml: checks + coverage upload; release.yml: release dispatch + npm publish
+├── .github/workflows/   # ci.yml: checks + coverage upload; release.yml: release dispatch + npm staging
 └── tsconfig.json        # typecheck configuration
 ```
 
@@ -281,11 +281,12 @@ require is in place:
   `index.ts`, `README.md`, `CHANGELOG.md`, `LICENSE` and `config.example.json`.
 
 To cut a release, dispatch the **Release** workflow — see [Releases](#releases). A hand-run
-`npm login && npm pack --dry-run && npm publish` still works and applies the same `files` list and
-`prepublishOnly` check, but it skips the tag and the GitHub release, leaving the registry and the
-changelog disagreeing. A scoped package is private by default; `publishConfig.access: "public"` in
-`package.json` keeps it public without `--access public`. Verify an install with
-`pi install npm:@rrgarcia/pi-cortecs`.
+`npm login && npm pack --dry-run && npm stage publish` still works and applies the same `files`
+list and `prepublishOnly` check, but it skips the tag and the GitHub release, leaving the registry
+and the changelog disagreeing. A scoped package is private by default;
+`publishConfig.access: "public"` in `package.json` keeps it public without `--access public`.
+Verify an install with `pi install npm:@rrgarcia/pi-cortecs` — after the staged version has been
+approved, since a staged version is not installable yet.
 
 ### Releases
 
@@ -293,10 +294,11 @@ A release is one dispatch of `.github/workflows/release.yml` — Actions → **R
 workflow_, with `version: X.Y.Z` (no leading `v`). It refuses to run unless `HEAD` is
 `origin/master`, `package.json` already says `X.Y.Z`, and the newest **CI** run succeeded for
 exactly that commit. It then renders the notes from conventional commits with
-[git-cliff](https://git-cliff.org) (`cliff.toml`), writes the tarball's `CHANGELOG.md`, publishes
-to npm with OIDC [trusted publishing](https://docs.npmjs.com/trusted-publishers) — no npm token in
-the repository, and every tarball carries a provenance attestation — and finally creates the
-annotated tag `vX.Y.Z` and the GitHub release with those notes as its body.
+[git-cliff](https://git-cliff.org) (`cliff.toml`), writes the tarball's `CHANGELOG.md`, creates the
+annotated tag `vX.Y.Z`, **stages** the package on npm with OIDC
+[trusted publishing](https://docs.npmjs.com/trusted-publishers) — no npm token in the repository,
+and every tarball carries a provenance attestation — and finally creates the GitHub release with
+those notes as its body, marked as staged.
 
 Bump the version in a commit on `master` first (`package.json` and `package-lock.json`) and let CI
 go green: the dispatch validates, it never writes to the branch.
@@ -307,7 +309,8 @@ npm run release:notes -- v0.2.0    # the same notes locally; git-cliff is pinned
 ```
 
 `dry_run` defaults to on and stops before the tag: notes rendered, tarball inspected, nothing
-published. Uncheck it, or pass `-f dry_run=false`, to release.
+staged. Uncheck it, or pass `-f dry_run=false`, to release. The dry run stages into a throwaway
+build (`npm stage publish --dry-run`), so it exercises the real command without touching npm.
 
 GitHub Releases is the changelog's single source of truth: a commit that ships a user-visible
 change must be `feat:`, `fix:`, `perf:`, `refactor:`, `revert:` or `chore:` — `docs:`, `test:`,
@@ -315,20 +318,47 @@ change must be `feat:`, `fix:`, `perf:`, `refactor:`, `revert:` or `chore:` — 
 `gh release edit vX.Y.Z --notes-file <file>`; there is no changelog file in the repository to keep
 in step.
 
+#### Approval: the release is staged, not live
+
+The workflow runs `npm stage publish`, so the version lands in npm's staging area and nothing is
+installable yet. Approval needs proof of presence, which an OIDC token cannot provide, so it is
+yours to do — with 2FA, from a terminal or from npmjs.com:
+
+```bash
+npm stage list                       # find the stage id for the version
+npm stage view <stage-id>            # dist-tag, shasum, publisher
+npm stage download <stage-id>        # inspect the tarball
+npm stage approve <stage-id>         # publishes it for real
+npm stage reject <stage-id>          # or discard it
+```
+
+The GitHub release body says **staged, not yet live**, because the release object is created by the
+run that stages and no workflow can see your approval. After approving, either leave the note (the
+version is live and the wording is historical) or correct it with
+`gh release edit vX.Y.Z --notes-file <file>`.
+
+A re-dispatch before approval fails on npm's own "already staged" error: `npm view` only sees
+published versions and `npm stage list` needs interactive auth, so CI cannot detect a staged
+version. Approve or reject it first, then re-dispatch — an approved version is skipped by the stage
+step, so that retry finishes.
+
 One-time setup, npm side — npmjs.com → the package → Settings → Trusted publishing, GitHub
 Actions:
 
 - repository `RubenRibGarcia/pi-cortecs`, workflow filename `release.yml`, no environment.
-- tick **Allow npm publish**. Trusted publishers created after 3 September 2026 default to staged
-  publishing only, and a plain `npm publish` fails until direct publishing is allowed.
+- leave **Allow npm publish** unticked. `npm stage publish` is always allowed on a trusted
+  publisher; direct publishing is the optional extra, and leaving it off is what makes the review
+  step enforced rather than procedural. Trusted publishers created after 3 September 2026 default
+  to exactly this; older connections cannot be edited, so delete the connection and create it
+  again with only staged publishing allowed.
 
 One-time setup, GitHub side: nothing. `contents: write` on the release job covers the tag and the
 release, and with no release PR there is no Actions-created pull request to allow. Provenance
 needs a public repository; a private one publishes without an attestation.
 
 The release job refuses a version that disagrees with `package.json`, inspects `npm pack --dry-run`
-for the six files `files` promises, and skips publishing when that version is already on the
-registry — so a retry after a half-finished run finishes instead of failing.
+for the six files `files` promises, and skips staging when that version is already published — so a
+retry after an approval finishes instead of failing.
 
 ## License
 
