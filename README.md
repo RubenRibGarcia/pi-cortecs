@@ -352,9 +352,12 @@ Actions:
   to exactly this; older connections cannot be edited, so delete the connection and create it
   again with only staged publishing allowed.
 
-One-time setup, GitHub side: nothing. `contents: write` on the release job covers the tag and the
-release, and with no release PR there is no Actions-created pull request to allow. Provenance
-needs a public repository; a private one publishes without an attestation.
+One-time setup, GitHub side: nothing is required. `contents: write` on the release job covers the
+tag and the release, and with no release PR there is no Actions-created pull request to allow.
+`NPM_STAGE_ACCESS_TOKEN` is optional — the staging step passes it as `NODE_AUTH_TOKEN`, which
+`setup-node`'s `.npmrc` reads, as a fallback for a registry that declines the OIDC exchange; OIDC
+is attempted first and its token replaces it when it succeeds, so a missing secret changes nothing.
+Provenance needs a public repository; a private one publishes without an attestation.
 
 The release job refuses a version that disagrees with `package.json`, inspects `npm pack --dry-run`
 for the six files `files` promises, and skips staging when that version is already published — so a

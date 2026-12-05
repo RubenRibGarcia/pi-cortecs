@@ -237,6 +237,12 @@ jobs:
 
       - name: Stage the package
         if: ${{ !inputs.dry_run && steps.registry.outputs.already_published != 'true' }}
+        env:
+          # `setup-node` wrote `//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}` into this
+          # job's .npmrc, so `NODE_AUTH_TOKEN` is the only name that reaches npm — the secret's
+          # own name never appears to npm. OIDC is still tried first and its token replaces this
+          # one on success, so the token is a fallback, not a replacement for trusted publishing.
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_STAGE_ACCESS_TOKEN }}
         # `--loglevel=verbose` is deliberate: npm's trusted-publishing exchange fails *silently*.
         # `lib/utils/oidc.js` logs the registry's reason at `verbose` and returns undefined, so at
         # the default level a bad trusted publisher reaches the user as a bare E401 "token seems

@@ -387,6 +387,11 @@ enforced rather than procedural. Trusted publishers created after 3 September 20
 stage-only. Existing connections cannot be edited: to move to stage-only, delete the connection
 and create it again — which is the state this workflow now requires.
 
+`NPM_STAGE_ACCESS_TOKEN` is optional. The staging step passes it as `NODE_AUTH_TOKEN` — the only
+name `setup-node`'s generated `.npmrc` reads, so the secret's own name never reaches npm — as a
+fallback for a registry that declines the OIDC exchange. OIDC is attempted first and its token
+replaces this one on success, so a missing secret only removes the fallback; it is not a failure.
+
 ## Guardrails
 
 - **Never commit `CHANGELOG.md` or `release-notes.md`** — both are gitignored release artifacts.
