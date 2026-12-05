@@ -8,7 +8,7 @@
 #   local preview:  npm run release:notes -- v0.1.0
 #   in CI:          git cliff --tag v0.1.0 --unreleased --strip all
 #
-# Only feat / fix / perf / refactor / revert reach a release; everything else is
+# Only feat / fix / perf / refactor / revert / chore reach a release; everything else is
 # developer noise, and non-conventional messages (merge commits) are dropped.
 
 [changelog]
@@ -38,16 +38,30 @@ protect_breaking_commits = true
 tag_pattern = "v[0-9]*"
 sort_commits = "oldest"
 
+# `message` is matched against the whole conventional subject (`type(scope)!: description`), and
+# git-cliff applies it with `is_match` — so a bare `^feat` is a *prefix* match that also swallows
+# `feature:`, exactly as `^fix` swallows `fixture:` and `^test` swallows `testimony:`. Every
+# pattern is therefore anchored to a complete conventional header: type, optional `(scope)`,
+# optional `!`, then the colon. Single-quoted TOML literal strings keep the regex backslashes
+# readable.
+#
+# Nothing may be left unmatched either: an unparsed commit is not dropped, git-cliff falls back to
+# grouping it under its own capitalised type (`### Fixture`), so the trailing catch-all is what
+# keeps junk types — and a typo in one of the real ones — out of the notes.
+#
+# `protect_breaking_commits` still promotes a breaking commit out of a skip, on purpose: a
+# `refactor!:` that breaks users has to be visible even if its type is normally filtered.
 commit_parsers = [
-  { message = "^feat", group = "Added" },
-  { message = "^fix", group = "Fixed" },
-  { message = "^perf", group = "Performance" },
-  { message = "^refactor", group = "Changed" },
-  { message = "^revert", group = "Reverted" },
-  { message = "^docs", skip = true },
-  { message = "^test", skip = true },
-  { message = "^ci", skip = true },
-  { message = "^build", skip = true },
-  { message = "^chore", skip = true },
-  { message = "^style", skip = true },
+  { message = '^feat(\([^)]*\))?!?:', group = "Added" },
+  { message = '^fix(\([^)]*\))?!?:', group = "Fixed" },
+  { message = '^perf(\([^)]*\))?!?:', group = "Performance" },
+  { message = '^refactor(\([^)]*\))?!?:', group = "Changed" },
+  { message = '^revert(\([^)]*\))?!?:', group = "Reverted" },
+  { message = '^chore(\([^)]*\))?!?:', group = "Maintenance" },
+  { message = '^docs(\([^)]*\))?!?:', skip = true },
+  { message = '^test(\([^)]*\))?!?:', skip = true },
+  { message = '^ci(\([^)]*\))?!?:', skip = true },
+  { message = '^build(\([^)]*\))?!?:', skip = true },
+  { message = '^style(\([^)]*\))?!?:', skip = true },
+  { message = '.*', skip = true },
 ]

@@ -307,8 +307,8 @@ npm run release:notes -- v0.2.0    # the same notes locally; git-cliff is pinned
 published. Uncheck it, or pass `-f dry_run=false`, to release.
 
 GitHub Releases is the changelog's single source of truth: a commit that ships a user-visible
-change must be `feat:`, `fix:`, `perf:`, `refactor:` or `revert:` — `docs:`, `test:`, `ci:`,
-`build:`, `chore:` and `style:` never reach a release. Correct published notes with
+change must be `feat:`, `fix:`, `perf:`, `refactor:`, `revert:` or `chore:` — `docs:`, `test:`,
+`ci:`, `build:` and `style:` never reach a release. Correct published notes with
 `gh release edit vX.Y.Z --notes-file <file>`; there is no changelog file in the repository to keep
 in step.
 

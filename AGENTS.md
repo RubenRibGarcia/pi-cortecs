@@ -281,8 +281,10 @@ token fails CI rather than passing silently.
 
 [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/), enforced socially and by
 `cliff.toml` — a commit that ships a user-visible change **must** be `feat:`, `fix:`, `perf:`,
-`refactor:` or `revert:`, because those are the only types `cliff.toml` keeps. `docs:`, `test:`,
-`ci:`, `build:`, `chore:` and `style:` are skipped and never reach a release.
+`refactor:`, `revert:` or `chore:`, because those are the only types `cliff.toml` keeps (`chore:`
+under **Maintenance**, for dependency bumps and repo config). `docs:`, `test:`, `ci:`, `build:` and
+`style:` are skipped and never reach a release; anything else is dropped by the catch-all parser,
+so an unlisted type cannot slip into the notes under a generated heading.
 
 ```text
 <type>(<scope>): <description>
@@ -297,7 +299,7 @@ token fails CI rather than passing silently.
 | `docs`     | README, AGENTS.md, comments only                                     |
 | `style`    | Formatting only                                                      |
 | `test`     | Suite changes with no production change                              |
-| `chore`    | Tooling, dependency bumps, repo config                               |
+| `chore`    | Tooling, dependency bumps, repo config → **Maintenance**             |
 | `ci`       | `.github/workflows/`                                                 |
 | `build`    | Package manifest, release plumbing                                   |
 | `revert`   | Revert                                                               |
