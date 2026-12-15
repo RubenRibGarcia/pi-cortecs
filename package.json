@@ -1,6 +1,6 @@
 {
 	"name": "@rrgarcia/pi-cortecs",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"description": "Pi provider extension for Cortecs: model discovery from /v1/models with readable model names and optional EU-native, zero-data-retention and provider filters",
 	"type": "module",
 	"license": "MIT",
