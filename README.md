@@ -94,6 +94,13 @@ by `/cortecs`) and no catalog request is made, while the last validated config s
   environment, or none), last refresh, last error.
 - `/cortecs models` — the whole catalog as display name next to the id you type.
   `/model cortecs/…` still takes the id.
+- `/cortecs config` — interactive panel over the same keys `config.json` holds. Each key is
+  shown under a human label with its JSON key as a hint; Enter cycles booleans
+  (`unset` / `on` / `off`), text and list keys open a single-line input, `s` saves and
+  refreshes the catalog, Esc discards the edits. Saving writes the config file currently in
+  effect (else the project file) and applies the same values to the catalog query and to
+  chat requests. Needs TUI mode; a broken `config.json` is reported instead of being
+  overwritten.
 - `/cortecs refresh` — reload `config.json`, refresh the catalog over the network, and persist it.
 
 An unrecognised argument is reported instead of silently showing the status.
