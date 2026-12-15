@@ -898,13 +898,12 @@ test("edits a text key through its input submenu and saves it", async () => {
 		const { command } = loadExtension();
 
 		const { refreshes } = await runConfigView(command, async (panel) => {
-			// Enter opens the currency input seeded with USD. The host's Input seeds with the
-			// cursor at the start, so typed text prepends — the same as Pi's own ui.input.
-			// Clear it with two forward-deletes, then type the new currency and submit.
+			// Enter opens the currency input seeded with USD. The cursor starts at the end of the
+			// seeded value, so backspace clears it before typing the new currency.
 			panel.component.handleInput?.("\r");
-			panel.component.handleInput?.("\u001b[3~");
-			panel.component.handleInput?.("\u001b[3~");
-			panel.component.handleInput?.("\u001b[3~");
+			panel.component.handleInput?.("\u007f");
+			panel.component.handleInput?.("\u007f");
+			panel.component.handleInput?.("\u007f");
 			panel.component.handleInput?.("E");
 			panel.component.handleInput?.("U");
 			panel.component.handleInput?.("R");
