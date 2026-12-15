@@ -886,9 +886,18 @@ function textSubmenu(field: string, initial: string, done: (value: string | unde
 	input.onSubmit = (value) => done(value);
 	input.onEscape = () => done(undefined);
 	return {
-		render: (width: number) => input.render(width),
-		handleInput: (data: string) => input.handleInput(data),
-		invalidate: () => input.invalidate(),
+		// Named methods, not arrows: V8 coverage reports function names, and two anonymous
+		// `render`/`handleInput`/`invalidate` functions in one file make `lcov --add-tracefile`
+		// reject the report as inconsistent when CI merges the per-version coverage.
+		render: function submenuRender(width: number) {
+			return input.render(width);
+		},
+		handleInput: function submenuHandleInput(data: string) {
+			input.handleInput(data);
+		},
+		invalidate: function submenuInvalidate() {
+			input.invalidate();
+		},
 	};
 }
 
@@ -977,13 +986,13 @@ async function openConfigView(ctx: ExtensionCommandContext): Promise<void> {
 
 			return {
 				capturesViewportInput: settingsList.capturesViewportInput,
-				render(width: number) {
+				render: function panelRender(width: number) {
 					return container.render(width);
 				},
-				invalidate() {
+				invalidate: function panelInvalidate() {
 					container.invalidate();
 				},
-				handleInput(data: string) {
+				handleInput: function panelHandleInput(data: string) {
 					if ((data === "s" || data === "S") && !submenuOpen) {
 						const error = writeConfig(configFromDisplay(display));
 						if (error) {
