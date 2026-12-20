@@ -8,7 +8,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -92,12 +92,32 @@ interface ProviderAuthStatus {
 }
 
 interface CommandContext {
+	mode?: "tui" | "rpc" | "json" | "print";
 	modelRegistry: {
 		refresh: () => Promise<{ aborted: boolean; errors: Map<string, Error> }>;
 		getProviderAuthStatus: () => ProviderAuthStatus;
 	};
-	ui: { notify: (message: string, type?: NotifyType) => void };
+	ui: {
+		notify: (message: string, type?: NotifyType) => void;
+		/** Present in TUI mode; the config view drives the panel through this. */
+		custom?: (
+			factory: (
+				tui: { requestRender: () => void },
+				theme: { fg: (color: string, text: string) => string; bold: (text: string) => string },
+				kb: unknown,
+				done: (result: unknown) => void,
+			) => { handleInput?: (data: string) => void; render?: (width: number) => string[] },
+		) => Promise<unknown>;
+	};
 }
+
+interface CompletionItem {
+	value: string;
+	label: string;
+	description?: string;
+}
+
+type ArgumentCompletions = (prefix: string) => CompletionItem[] | null;
 
 interface LoadedExtension {
 	providerId: string;
@@ -105,6 +125,7 @@ interface LoadedExtension {
 	refresh: NonNullable<ProviderConfig["refreshModels"]>;
 	stream: NonNullable<ProviderConfig["streamSimple"]>;
 	command: CommandHandler;
+	complete: ArgumentCompletions;
 }
 
 // =============================================================================
@@ -125,15 +146,20 @@ function loadExtension(): LoadedExtension {
 	let providerId = "";
 	let config: ProviderConfig | undefined;
 	let command: CommandHandler | undefined;
+	let complete: ArgumentCompletions | undefined;
 
 	const pi = {
 		registerProvider: (id: string, value: ProviderConfig) => {
 			providerId = id;
 			config = value;
 		},
-		registerCommand: (name: string, definition: { handler: CommandHandler }) => {
+		registerCommand: (
+			name: string,
+			definition: { handler: CommandHandler; getArgumentCompletions?: ArgumentCompletions },
+		) => {
 			assert.equal(name, "cortecs");
 			command = definition.handler;
+			complete = definition.getArgumentCompletions;
 		},
 	};
 
@@ -148,6 +174,7 @@ function loadExtension(): LoadedExtension {
 		refresh: requireValue(registered.refreshModels, "extension did not register refreshModels"),
 		stream: requireValue(registered.streamSimple, "extension did not register streamSimple"),
 		command: requireValue(command, "extension did not register the /cortecs command"),
+		complete: requireValue(complete, "extension did not register /cortecs argument completions"),
 	};
 }
 
@@ -168,6 +195,8 @@ function withEnv(values: Record<string, string | undefined>, run: () => Promise<
 interface Workspace {
 	project: string;
 	agent: string;
+	projectConfig: string;
+	globalConfig: string;
 	writeConfig: (value: unknown) => void;
 	writeGlobalConfig: (value: unknown) => void;
 	writeRaw: (text: string) => void;
@@ -187,6 +216,8 @@ function makeWorkspace(): Workspace {
 	return {
 		project,
 		agent,
+		projectConfig,
+		globalConfig,
 		writeConfig: (value) => writeFileSync(projectConfig, JSON.stringify(value)),
 		writeGlobalConfig: (value) => writeFileSync(globalConfig, JSON.stringify(value)),
 		writeRaw: (text) => writeFileSync(projectConfig, text),
@@ -512,6 +543,20 @@ test("lists display names beside ids for /cortecs models", async () => {
 	}
 });
 
+test("completes /cortecs arguments", async () => {
+	const { complete } = loadExtension();
+	assert.deepEqual(
+		requireValue(complete(""), "no completions for empty prefix").map((item) => item.value),
+		["config", "models", "refresh"],
+	);
+	assert.deepEqual(
+		requireValue(complete("m"), "no completions for prefix m").map((item) => item.value),
+		["models"],
+	);
+	assert.equal(complete("models "), null, "no completions after the argument");
+	assert.equal(complete("nope"), null);
+});
+
 test("rejects an unknown /cortecs argument", async () => {
 	const { command } = loadExtension();
 	const [notification] = await runCommand(command, "model");
@@ -758,6 +803,293 @@ test("reports invalid JSON", async () => {
 		} finally {
 			stub.restore();
 		}
+	});
+});
+
+// =============================================================================
+// Config view (/cortecs config)
+// =============================================================================
+
+/** A theme stub: decoration only, identity keeps assertions readable. */
+const plainTheme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
+
+interface Panel {
+	/** The component the panel rendered, so a test can drive its keys. */
+	component: { handleInput?: (data: string) => void; render?: (width: number) => string[] };
+	/** Resolves when the panel closes. */
+	done: Promise<unknown>;
+}
+
+/**
+ * Drive `/cortecs config` with a simulated terminal: open the panel, let the test press
+ * keys through `drive`, then return once the panel has closed.
+ */
+async function runConfigView(
+	command: CommandHandler,
+	drive: (panel: Panel) => Promise<void>,
+	options: { mode?: CommandContext["mode"]; refreshErrors?: Map<string, Error> } = {},
+): Promise<{ notifications: { message: string; type?: NotifyType }[]; opened: boolean; refreshes: number }> {
+	const notifications: { message: string; type?: NotifyType }[] = [];
+	let opened = false;
+	let refreshes = 0;
+
+	const ctx: CommandContext = {
+		mode: options.mode ?? "tui",
+		modelRegistry: {
+			refresh: async () => {
+				refreshes++;
+				return { aborted: false, errors: options.refreshErrors ?? new Map<string, Error>() };
+			},
+			getProviderAuthStatus: () => ({ configured: true, source: "stored" }),
+		},
+		ui: {
+			notify: (message, type) => {
+				notifications.push({ message, type });
+			},
+			custom: (factory) => {
+				opened = true;
+				// Each open gets its own promise, so the loop in openConfigView can reopen the
+				// panel after a refresh failure and be driven again.
+				let close: ((value: unknown) => void) | undefined;
+				const done = new Promise<unknown>((resolve) => {
+					close = resolve;
+				});
+				const component = factory(
+					{ requestRender: (): void => undefined },
+					plainTheme,
+					undefined,
+					(result: unknown): void => close?.(result),
+				);
+				// Drive the panel as it opens, then let the command continue.
+				void drive({ component, done });
+				return done;
+			},
+		},
+	};
+
+	await command("config", ctx);
+	return { notifications, opened, refreshes };
+}
+
+test("opens the config panel with human labels and raw keys", async () => {
+	const workspace = makeWorkspace();
+	await withWorkspace(workspace, async () => {
+		workspace.writeGlobalConfig({ eu_native: true, quantizations: ["fp8"] });
+		const { command } = loadExtension();
+
+		const { opened, notifications } = await runConfigView(command, async (panel) => {
+			const lines = (panel.component.render?.(80) ?? []).join("\n");
+			// Labels are human-readable; the focused row's hint carries the JSON key and meaning.
+			assert.match(lines, /EU-only providers/);
+			assert.match(lines, /Quantizations/);
+			assert.match(lines, /currency \u2014 Pricing currency requested from \/models/);
+			// Values render as display words, not raw JSON.
+			assert.match(lines, /EU-only providers\s+on/);
+			assert.match(lines, /Quantizations\s+fp8/);
+			assert.match(lines, /Editing user config:/, "the panel opens on the user config by default");
+			assert.match(
+				lines,
+				/to change · .* to cancel · s to save · g switch scope/,
+				"save and scope hints sit inline with the list's own hint line",
+			);
+			// Escape closes the panel without saving.
+			panel.component.handleInput?.("\u001b");
+		});
+
+		assert.equal(opened, true, "the panel should open in TUI mode");
+		assert.deepEqual(notifications, [], "cancelling notifies nothing and writes nothing");
+		assert.deepEqual(
+			JSON.parse(readFileSync(workspace.globalConfig, "utf8")),
+			{ eu_native: true, quantizations: ["fp8"] },
+			"cancelling leaves the file untouched",
+		);
+	});
+});
+
+test("saving writes the JSON key and refreshes the catalog", async () => {
+	const workspace = makeWorkspace();
+	await withWorkspace(workspace, async () => {
+		workspace.writeGlobalConfig({ currency: "EUR", eu_native: true });
+		const { command } = loadExtension();
+
+		const { notifications, refreshes } = await runConfigView(command, async (panel) => {
+			// Move to the eu_native row and toggle it on -> off -> unset -> on? Just toggle once:
+			// from `on` the next value is `off`, which writes the boolean false (not a display word).
+			panel.component.handleInput?.("\u001b[B");
+			panel.component.handleInput?.("\r");
+			panel.component.handleInput?.("s");
+		});
+
+		const saved = JSON.parse(readFileSync(workspace.globalConfig, "utf8")) as Record<string, unknown>;
+		assert.equal(saved.eu_native, false, "the on/off display word is written as a JSON boolean");
+		assert.equal(saved.currency, "EUR", "untouched keys are preserved");
+		assert.equal(existsSync(workspace.projectConfig), false, "saving defaults to the user config");
+		assert.equal(refreshes, 1, "saving triggers exactly one catalog refresh");
+		assert.match(notifications.at(-1)?.message ?? "", /config saved and catalog refreshed/);
+	});
+});
+
+test("edits a text key through its input submenu and saves it", async () => {
+	const workspace = makeWorkspace();
+	await withWorkspace(workspace, async () => {
+		workspace.writeGlobalConfig({ currency: "USD" });
+		const { command } = loadExtension();
+
+		const { refreshes } = await runConfigView(command, async (panel) => {
+			// Enter opens the currency input seeded with USD. The cursor starts at the end of the
+			// seeded value, so backspace clears it before typing the new currency. The leading
+			// G also proves the scope toggle key is typed as text while the submenu is open.
+			panel.component.handleInput?.("\r");
+			panel.component.handleInput?.("\u007f");
+			panel.component.handleInput?.("\u007f");
+			panel.component.handleInput?.("\u007f");
+			panel.component.handleInput?.("G");
+			panel.component.handleInput?.("B");
+			panel.component.handleInput?.("P");
+			panel.component.handleInput?.("\r");
+			panel.component.handleInput?.("s");
+		});
+
+		const saved = JSON.parse(readFileSync(workspace.globalConfig, "utf8")) as Record<string, unknown>;
+		assert.equal(saved.currency, "GBP", "the typed value is written under the JSON key");
+		assert.equal(refreshes, 1);
+	});
+});
+
+test("switches the panel to the project config and saves there", async () => {
+	const workspace = makeWorkspace();
+	await withWorkspace(workspace, async () => {
+		workspace.writeGlobalConfig({ currency: "USD" });
+		workspace.writeConfig({ eu_native: true });
+		const { command } = loadExtension();
+
+		const { refreshes } = await runConfigView(command, async (panel) => {
+			assert.match((panel.component.render?.(80) ?? []).join("\n"), /Editing user config:/);
+			panel.component.handleInput?.("g");
+			const lines = (panel.component.render?.(80) ?? []).join("\n");
+			assert.match(lines, /Editing project config:/);
+			assert.match(lines, /EU-only providers\s+on/, "the project file's values load on switch");
+			panel.component.handleInput?.("\u001b[B");
+			panel.component.handleInput?.("\r");
+			panel.component.handleInput?.("s");
+		});
+
+		assert.deepEqual(JSON.parse(readFileSync(workspace.projectConfig, "utf8")), { eu_native: false });
+		assert.deepEqual(JSON.parse(readFileSync(workspace.globalConfig, "utf8")), { currency: "USD" });
+		assert.equal(refreshes, 1);
+	});
+});
+
+test("marks unsaved changes and reloads the target config on scope switch", async () => {
+	const workspace = makeWorkspace();
+	await withWorkspace(workspace, async () => {
+		workspace.writeGlobalConfig({ currency: "USD" });
+		workspace.writeConfig({ eu_native: true });
+		const { command } = loadExtension();
+
+		await runConfigView(command, async (panel) => {
+			const render = (): string => (panel.component.render?.(80) ?? []).join("\n");
+			assert.doesNotMatch(render(), /Cortecs config \*/, "clean values carry no marker");
+			// Move to eu_native and toggle unset -> on so the user config has an unsaved edit.
+			panel.component.handleInput?.("\u001b[B");
+			panel.component.handleInput?.("\r");
+			const dirty = render();
+			assert.match(dirty, /Cortecs config \*/, "the title is marked when any value is dirty");
+			assert.match(dirty, /EU-only providers \*/, "the changed row is marked");
+
+			panel.component.handleInput?.("g");
+			const project = render();
+			assert.match(project, /Editing project config:/);
+			assert.match(project, /EU-only providers\s+on/, "the project values load");
+			assert.doesNotMatch(project, /\*/, "a fresh scope starts clean");
+
+			panel.component.handleInput?.("g");
+			const user = render();
+			assert.match(user, /Editing user config:/);
+			assert.match(user, /EU-only providers\s+unset/, "the user file is re-read, discarding the in-memory edit");
+			assert.doesNotMatch(user, /\*/);
+			panel.component.handleInput?.("\u001b");
+		});
+	});
+});
+
+test("refuses to edit a broken target config", async () => {
+	const workspace = makeWorkspace();
+	await withWorkspace(workspace, async () => {
+		workspace.writeConfig({ eu_native: true });
+		workspace.writeGlobalConfig({ bogus: 1 });
+		const { command } = loadExtension();
+
+		const { opened, notifications } = await runConfigView(command, async () => {
+			return;
+		});
+
+		assert.equal(opened, false, "a broken user config is reported rather than opened");
+		assert.match(notifications[0]?.message ?? "", /unknown key "bogus"/);
+	});
+});
+
+test("keeps the panel open and reports a refresh failure", async () => {
+	const workspace = makeWorkspace();
+	await withWorkspace(workspace, async () => {
+		const { command } = loadExtension();
+		const failures = new Map<string, Error>([["cortecs", new Error("network down")]]);
+		let passes = 0;
+
+		const { notifications, refreshes } = await runConfigView(
+			command,
+			async (panel) => {
+				// First pass: save. The refresh then fails, so the loop reopens the panel.
+				// Second pass: escape, which cancels.
+				panel.component.handleInput?.(passes++ === 0 ? "s" : "\u001b");
+			},
+			{ refreshErrors: failures },
+		);
+
+		assert.equal(refreshes, 1, "the save was attempted once");
+		assert.ok(
+			notifications.some((note) => /refresh failed.*network down/.test(note.message)),
+			"the refresh error is surfaced",
+		);
+		assert.ok(
+			notifications.some((note) => note.type === "error"),
+			"the refresh error is reported as an error",
+		);
+	});
+});
+
+test("refuses to open the panel on a broken config", async () => {
+	const workspace = makeWorkspace();
+	await withWorkspace(workspace, async () => {
+		workspace.writeConfig({ bogus: 1 });
+		const { command } = loadExtension();
+
+		const { opened, notifications } = await runConfigView(command, async () => {
+			return;
+		});
+
+		assert.equal(opened, false, "must not open over a file it would have to discard");
+		assert.equal(notifications.length, 1);
+		assert.equal(notifications[0]?.type, "error");
+		assert.match(notifications[0]?.message ?? "", /unknown key "bogus"/);
+	});
+});
+
+test("tells a non-TUI session to edit the file instead", async () => {
+	const workspace = makeWorkspace();
+	await withWorkspace(workspace, async () => {
+		const { command } = loadExtension();
+		const { opened, notifications } = await runConfigView(
+			command,
+			async () => {
+				return;
+			},
+			{ mode: "print" },
+		);
+
+		assert.equal(opened, false);
+		assert.equal(notifications[0]?.type, "warning");
+		assert.match(notifications[0]?.message ?? "", /needs TUI mode/);
 	});
 });
 
