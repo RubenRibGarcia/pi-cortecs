@@ -40,11 +40,12 @@ Pick a model with `/model` (`cortecs/…`), or run
 
 ## Configuration
 
-| Variable                    | Default | Meaning                                                                                                                                                 |
-| --------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CORTECS_API_KEY`           | –       | Inference key. Also sent to `/models`, so the catalog is scoped to what the key may use.                                                                |
-| `CORTECS_CURRENCY`          | `USD`   | Currency requested for pricing (`/models?currency=`). Prices are per 1M tokens, matching Pi's cost units. Overridden by `currency` in `config.json`.    |
-| `CORTECS_MAX_OUTPUT_TOKENS` | `32768` | Ceiling for the per-model output limit. Cortecs often reports `max_output_tokens` equal to the whole context window, which is not a usable request cap. |
+| Variable                     | Default | Meaning                                                                                                                                                                                    |
+| ---------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `CORTECS_API_KEY`            | –       | Inference key. Also sent to `/models`, so the catalog is scoped to what the key may use.                                                                                                   |
+| `CORTECS_MANAGEMENT_API_KEY` | –       | Management key used only by `/cortecs balance` (needs `read:billing.balance`). Falls back to `<agent dir>/extensions/pi-cortecs/management-key`. Never sent to `/models` or chat requests. |
+| `CORTECS_CURRENCY`           | `USD`   | Currency requested for pricing (`/models?currency=`). Prices are per 1M tokens, matching Pi's cost units. Overridden by `currency` in `config.json`.                                       |
+| `CORTECS_MAX_OUTPUT_TOKENS`  | `32768` | Ceiling for the per-model output limit. Cortecs often reports `max_output_tokens` equal to the whole context window, which is not a usable request cap.                                    |
 
 ## Config file
 
@@ -92,6 +93,13 @@ by `/cortecs`) and no catalog request is made, while the last validated config s
 - `/cortecs` — catalog status: model count, pricing currency, effective filters and the
   config file supplying them, resolved inference-key source (`stored login (auth.json)`,
   environment, or none), last refresh, last error.
+- `/cortecs balance` — fetch and print the project balance (`current_balance` and currency)
+  from Cortecs' management API. Needs a management API key: set `CORTECS_MANAGEMENT_API_KEY` or
+  write the key to `<agent dir>/extensions/pi-cortecs/management-key` (the env var wins). The key
+  is used only for this request and is never sent to `/models` or chat. Display only — no caching
+  or low-balance warnings. A missing key, a rejected key (401/403, e.g. missing
+  `read:billing.balance`), or a malformed response is reported as an error without echoing the
+  key.
 - `/cortecs models` — the whole catalog as display name next to the id you type.
   `/model cortecs/…` still takes the id.
 - `/cortecs config` — interactive panel over the same keys `config.json` holds. It opens on
@@ -105,7 +113,7 @@ by `/cortecs`) and no catalog request is made, while the last validated config s
   broken config file is reported instead of being overwritten.
 - `/cortecs refresh` — reload `config.json`, refresh the catalog over the network, and persist it.
 
-Argument completion suggests `config`, `models` and `refresh` after `/cortecs `. An
+Argument completion suggests `balance`, `config`, `models` and `refresh` after `/cortecs `. An
 unrecognised argument is reported instead of silently showing the status.
 
 ## Model names

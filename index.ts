@@ -13,6 +13,8 @@
  *      `<agent dir>/extensions/pi-cortecs/config.json`. See CONFIG_KEYS below.
  *   2. Environment:
  *      CORTECS_API_KEY             inference key; `pi auth login cortecs --api-key` stores one too
+ *      CORTECS_MANAGEMENT_API_KEY  management key for /cortecs balance; falls back to
+ *                                  `<agent dir>/extensions/pi-cortecs/management-key`
  *      CORTECS_CURRENCY            pricing currency requested from /models (default USD)
  *      CORTECS_MAX_OUTPUT_TOKENS   ceiling applied to reported max output tokens (default 32768)
  *
@@ -64,12 +66,16 @@ const BASE_URL = "https://api.cortecs.ai/v1";
 const API = "openai-completions" as const;
 
 const API_KEY_ENV = "CORTECS_API_KEY";
+const MANAGEMENT_KEY_ENV = "CORTECS_MANAGEMENT_API_KEY";
 const CURRENCY_ENV = "CORTECS_CURRENCY";
 const MAX_OUTPUT_ENV = "CORTECS_MAX_OUTPUT_TOKENS";
 
 /** Directory name this package uses for its own config, matching its npm name. */
 const EXTENSION_NAME = "pi-cortecs";
 const CONFIG_FILE = "config.json";
+const MANAGEMENT_KEY_FILE = "management-key";
+const BALANCE_PATH = "/manage/balance";
+const BALANCE_TIMEOUT_MS = 10_000;
 
 /** Every key config.json may contain. Unknown keys are an error, not silently ignored. */
 const CONFIG_KEYS = [
@@ -447,6 +453,39 @@ function userConfigPath(): string {
 	return join(getAgentDir(), "extensions", EXTENSION_NAME, CONFIG_FILE);
 }
 
+/** Where `/cortecs balance` looks for the management key when the env var is unset. */
+function managementKeyPath(): string {
+	return join(getAgentDir(), "extensions", EXTENSION_NAME, MANAGEMENT_KEY_FILE);
+}
+
+interface ManagementKeyLoad {
+	key?: string;
+	/** Where the key came from, for diagnostics; never the key itself. */
+	source?: string;
+	error?: string;
+}
+
+/**
+ * Resolve the management API key: `CORTECS_MANAGEMENT_API_KEY` wins, then the agent-dir
+ * key file. Kept out of config.json so that file stays non-secret and committable.
+ */
+function readManagementKey(): ManagementKeyLoad {
+	const env = envText(MANAGEMENT_KEY_ENV);
+	if (env) return { key: env, source: `$${MANAGEMENT_KEY_ENV}` };
+
+	const path = managementKeyPath();
+	let text: string;
+	try {
+		text = readFileSync(path, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+		return { error: `cannot read ${path}: ${errorText(error)}` };
+	}
+
+	const key = text.trim();
+	return key ? { key, source: path } : {};
+}
+
 function configPathForScope(scope: ConfigScope): string {
 	return scope === "user" ? userConfigPath() : projectConfigPath();
 }
@@ -814,6 +853,78 @@ function describeModels(): string {
 }
 
 // =============================================================================
+// Balance
+// =============================================================================
+
+/** `GET /manage/balance` response, as far as this extension reads it. */
+interface CortecsBalance {
+	current_balance: number;
+	currency: string;
+}
+
+/** Narrow the balance payload from `unknown`; a wrong shape is a failed request, not `NaN EUR`. */
+function parseBalance(raw: unknown): CortecsBalance | undefined {
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+	const record = raw as Record<string, unknown>;
+	if (typeof record.current_balance !== "number" || !Number.isFinite(record.current_balance)) return undefined;
+	if (typeof record.currency !== "string" || !record.currency.trim()) return undefined;
+	return { current_balance: record.current_balance, currency: record.currency.trim() };
+}
+
+/**
+ * Fetch the project balance with the management API key. This key is used here and nowhere
+ * else: it must never be sent to /models or /chat/completions.
+ */
+async function fetchBalance(apiKey: string, signal: AbortSignal): Promise<CortecsBalance> {
+	const url = `${BASE_URL}${BALANCE_PATH}`;
+	const response = await fetch(url, {
+		headers: { Accept: "application/json", Authorization: `Bearer ${apiKey}` },
+		signal,
+	});
+
+	if (!response.ok) {
+		const body = (await response.text().catch(() => "")).trim().slice(0, 200);
+		if (response.status === 401 || response.status === 403) {
+			throw new Error(
+				`balance request was rejected (${response.status} ${response.statusText}): the management API key must be valid and have the read:billing.balance permission${body ? ` — ${body}` : ""}`,
+			);
+		}
+		throw new Error(`GET ${url} failed: ${response.status} ${response.statusText}${body ? ` — ${body}` : ""}`);
+	}
+
+	let raw: unknown;
+	try {
+		raw = (await response.json()) as unknown;
+	} catch (error) {
+		throw new Error(`GET ${url} returned invalid JSON (${errorText(error)})`, { cause: error });
+	}
+
+	const balance = parseBalance(raw);
+	if (!balance) throw new Error(`GET ${url} returned an unexpected balance payload`);
+	return balance;
+}
+
+/** `/cortecs balance`: fetch and report the project balance, display-only. */
+async function showBalance(ctx: ExtensionCommandContext): Promise<void> {
+	const resolved = readManagementKey();
+	if (resolved.error) {
+		ctx.ui.notify(`Management API key: ${resolved.error}`, "error");
+		return;
+	}
+	if (!resolved.key) {
+		ctx.ui.notify(`No management API key: set $${MANAGEMENT_KEY_ENV} or write it to ${managementKeyPath()}`, "error");
+		return;
+	}
+
+	try {
+		const balance = await fetchBalance(resolved.key, AbortSignal.timeout(BALANCE_TIMEOUT_MS));
+		ctx.ui.notify(`${PROVIDER_NAME} balance: ${balance.current_balance} ${balance.currency}`, "info");
+	} catch (error) {
+		ctx.ui.notify(`${PROVIDER_NAME} balance failed: ${errorText(error)}`, "error");
+	}
+}
+
+// =============================================================================
 // Config view
 // =============================================================================
 
@@ -1118,11 +1229,12 @@ async function openConfigView(ctx: ExtensionCommandContext): Promise<void> {
 // Extension entry point
 // =============================================================================
 
-const COMMAND_ARGUMENTS = ["config", "models", "refresh"] as const;
+const COMMAND_ARGUMENTS = ["balance", "config", "models", "refresh"] as const;
 
 type CommandArgument = (typeof COMMAND_ARGUMENTS)[number];
 
 const COMMAND_ARGUMENT_DESCRIPTIONS: Record<CommandArgument, string> = {
+	balance: "Show the current project balance (needs a management API key)",
 	config: "Edit extension settings in an interactive panel",
 	models: "List model display names and ids",
 	refresh: "Reload config.json and refetch the catalog",
@@ -1145,7 +1257,7 @@ export default function cortecsExtension(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("cortecs", {
-		description: `Show ${PROVIDER_NAME} catalog status, list models (/cortecs models), or refresh it (/cortecs refresh)`,
+		description: `Show ${PROVIDER_NAME} catalog status, check the balance (/cortecs balance), list models (/cortecs models), or refresh it (/cortecs refresh)`,
 		getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
 			// The command takes at most one argument; don't offer more after it.
 			const trimmed = prefix.trimStart();
@@ -1159,6 +1271,11 @@ export default function cortecsExtension(pi: ExtensionAPI) {
 		},
 		handler: async (args: string, ctx: ExtensionCommandContext) => {
 			const mode = args.trim();
+
+			if (mode === "balance") {
+				await showBalance(ctx);
+				return;
+			}
 
 			if (mode === "refresh") {
 				const result = await ctx.modelRegistry.refresh({ providers: [PROVIDER_ID], allowNetwork: true, force: true });
@@ -1183,7 +1300,7 @@ export default function cortecsExtension(pi: ExtensionAPI) {
 
 			if (mode) {
 				ctx.ui.notify(
-					`Unknown argument "${mode}". Use /cortecs, /cortecs config, /cortecs models or /cortecs refresh.`,
+					`Unknown argument "${mode}". Use /cortecs, /cortecs balance, /cortecs config, /cortecs models or /cortecs refresh.`,
 					"warning",
 				);
 				return;

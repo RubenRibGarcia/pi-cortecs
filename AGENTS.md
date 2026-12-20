@@ -92,15 +92,15 @@ plain `cortecs`; the config directory is `.pi/extensions/pi-cortecs/`.
 
 ## User-Facing Surface
 
-| Area        | Surface                                                                                                                                                                                |
-| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Provider    | id `cortecs`, name `Cortecs`, base URL `https://api.cortecs.ai/v1`, api `openai-completions`                                                                                           |
-| Env         | `CORTECS_API_KEY`, `CORTECS_CURRENCY` (default `USD`), `CORTECS_MAX_OUTPUT_TOKENS` (default `32768`)                                                                                   |
-| Login       | `pi auth login cortecs --api-key` / `/login cortecs`; a stored key beats the env var                                                                                                   |
-| Config file | `config.json` from `<cwd>/.pi/extensions/pi-cortecs/`, else `<agent dir>/extensions/pi-cortecs/` — first found wins, no merge, values beat env                                         |
-| Config keys | `currency`, `eu_native`, `allow_zero_data_retention`, `allowed_providers`, `quantizations` (see `CONFIG_KEYS`; unknown = error)                                                        |
-| Commands    | `/cortecs` (status), `/cortecs models` (name + id table), `/cortecs config` (user by default, `g` toggles project, `s` saves), `/cortecs refresh` (reload config, refetch, persist)    |
-| Mapping     | `context_size`→`contextWindow`, `max_output_tokens`→`maxTokens` (clamped to context and the ceiling), `input_modalities`→`input`, `supported_features`→`reasoning`, `pricing.*`→`cost` |
+| Area        | Surface                                                                                                                                                                                                                                      |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Provider    | id `cortecs`, name `Cortecs`, base URL `https://api.cortecs.ai/v1`, api `openai-completions`                                                                                                                                                 |
+| Env         | `CORTECS_API_KEY`, `CORTECS_CURRENCY` (default `USD`), `CORTECS_MAX_OUTPUT_TOKENS` (default `32768`), `CORTECS_MANAGEMENT_API_KEY` (`/cortecs balance` only; falls back to `<agent dir>/extensions/pi-cortecs/management-key`)               |
+| Login       | `pi auth login cortecs --api-key` / `/login cortecs`; a stored key beats the env var                                                                                                                                                         |
+| Config file | `config.json` from `<cwd>/.pi/extensions/pi-cortecs/`, else `<agent dir>/extensions/pi-cortecs/` — first found wins, no merge, values beat env                                                                                               |
+| Config keys | `currency`, `eu_native`, `allow_zero_data_retention`, `allowed_providers`, `quantizations` (see `CONFIG_KEYS`; unknown = error)                                                                                                              |
+| Commands    | `/cortecs` (status), `/cortecs balance` (project balance via management key), `/cortecs models` (name + id table), `/cortecs config` (user by default, `g` toggles project, `s` saves), `/cortecs refresh` (reload config, refetch, persist) |
+| Mapping     | `context_size`→`contextWindow`, `max_output_tokens`→`maxTokens` (clamped to context and the ceiling), `input_modalities`→`input`, `supported_features`→`reasoning`, `pricing.*`→`cost`                                                       |
 
 ## Directory Structure
 
@@ -189,16 +189,17 @@ How it is built:
 
 Coverage already in place — extend it rather than inventing a parallel harness:
 
-| Area          | Cases                                                                                                                       |
-| ------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| Registration  | provider id/name/base URL/api, empty catalog                                                                                |
-| Mapping       | `/models` → chat models, output-limit clamping                                                                              |
-| Display names | one per prettifier rule, unclassifiable-token fallback, collision handling, re-prettify on restore, `/cortecs models` table |
-| Persistence   | persist after refresh, offline restore, catalog retained on abort                                                           |
-| Config        | discovery order, unknown keys, wrong types, invalid JSON (fails closed, no request)                                         |
-| Requests      | filter injection on the payload body                                                                                        |
-| Status        | stored login vs env key source, key never echoed                                                                            |
-| Commands      | unknown `/cortecs` argument is reported                                                                                     |
+| Area          | Cases                                                                                                                                                             |
+| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Registration  | provider id/name/base URL/api, empty catalog                                                                                                                      |
+| Mapping       | `/models` → chat models, output-limit clamping                                                                                                                    |
+| Display names | one per prettifier rule, unclassifiable-token fallback, collision handling, re-prettify on restore, `/cortecs models` table                                       |
+| Persistence   | persist after refresh, offline restore, catalog retained on abort                                                                                                 |
+| Config        | discovery order, unknown keys, wrong types, invalid JSON (fails closed, no request)                                                                               |
+| Requests      | filter injection on the payload body                                                                                                                              |
+| Status        | stored login vs env key source, key never echoed                                                                                                                  |
+| Commands      | unknown `/cortecs` argument is reported                                                                                                                           |
+| Balance       | management key env/file precedence, missing/unreadable key, rejected key (401/403) without echoing, malformed responses, management key kept off catalog requests |
 
 Conventions: test names are plain sentences describing behaviour (`"keeps the release codes when
 names would collide"`), assertions use `node:assert/strict`, and a new behaviour needs a test that
@@ -409,7 +410,9 @@ replaces this one on success, so a missing secret only removes the fallback; it 
 - **Never apply a config filter to only one side** — catalog query and chat body must agree.
 - **Never let a config error pass silently.** Unknown keys and bad types fail the refresh; that is
   the design, and `/cortecs` is where it surfaces.
-- **Never print or log the API key**, in code, tests or `/cortecs` output.
+- **Never print or log the API key**, in code, tests or `/cortecs` output. The same applies to the
+  management key, which must never be sent to `/models` or `/chat/completions` and must not live in
+  `config.json`.
 - Don't reformat, reorder or "tidy" `index.ts` sections as a drive-by; the file's shape is
   load-bearing for review.
 - Don't add a test framework, a bundler, or a build step without being asked.

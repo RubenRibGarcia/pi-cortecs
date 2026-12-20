@@ -258,6 +258,7 @@ function stubFetch(routes: Record<string, () => unknown>): { calls: FetchCall[];
 		const route = routes[path];
 		if (!route) return new Response(JSON.stringify({ error: "unexpected path" }), { status: 404 });
 		const body = route();
+		if (body instanceof Response) return body;
 		const status = typeof body === "object" && body !== null && "error" in body ? 401 : 200;
 		return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 	};
@@ -547,7 +548,11 @@ test("completes /cortecs arguments", async () => {
 	const { complete } = loadExtension();
 	assert.deepEqual(
 		requireValue(complete(""), "no completions for empty prefix").map((item) => item.value),
-		["config", "models", "refresh"],
+		["balance", "config", "models", "refresh"],
+	);
+	assert.deepEqual(
+		requireValue(complete("b"), "no completions for prefix b").map((item) => item.value),
+		["balance"],
 	);
 	assert.deepEqual(
 		requireValue(complete("m"), "no completions for prefix m").map((item) => item.value),
@@ -562,6 +567,152 @@ test("rejects an unknown /cortecs argument", async () => {
 	const [notification] = await runCommand(command, "model");
 	assert.equal(notification?.type, "warning");
 	assert.match(requireValue(notification, "no notification").message, /Unknown argument "model"/);
+});
+
+test("reads the management key from the env var before the key file", async () => {
+	const workspace = makeWorkspace();
+	await withWorkspace(workspace, async () => {
+		writeFileSync(join(workspace.agent, "extensions", "pi-cortecs", "management-key"), "file-key\n");
+		await withEnv({ CORTECS_MANAGEMENT_API_KEY: "env-key" }, async () => {
+			const { command } = loadExtension();
+			const stub = stubFetch({
+				"/v1/manage/balance": () => ({ current_balance: 1234.56, currency: "EUR" }),
+			});
+			try {
+				const [notification] = await runCommand(command, "balance");
+				assert.equal(notification?.type, "info");
+				assert.equal(notification?.message, "Cortecs balance: 1234.56 EUR");
+				assert.equal(stub.calls.length, 1);
+				assert.equal(stub.calls[0]?.url, "https://api.cortecs.ai/v1/manage/balance");
+				assert.equal(stub.calls[0]?.authorization, "Bearer env-key");
+			} finally {
+				stub.restore();
+			}
+		});
+	});
+});
+
+test("falls back to the management key file", async () => {
+	const workspace = makeWorkspace();
+	await withWorkspace(workspace, async () => {
+		writeFileSync(join(workspace.agent, "extensions", "pi-cortecs", "management-key"), "  file-key\n");
+		await withEnv({ CORTECS_MANAGEMENT_API_KEY: undefined }, async () => {
+			const { command } = loadExtension();
+			const stub = stubFetch({
+				"/v1/manage/balance": () => ({ current_balance: 0.5, currency: "USD" }),
+			});
+			try {
+				const [notification] = await runCommand(command, "balance");
+				assert.equal(notification?.type, "info");
+				assert.equal(notification?.message, "Cortecs balance: 0.5 USD");
+				assert.equal(stub.calls[0]?.authorization, "Bearer file-key");
+			} finally {
+				stub.restore();
+			}
+		});
+	});
+});
+
+test("reports a missing management key without making a request", async () => {
+	await withEnv({ CORTECS_MANAGEMENT_API_KEY: undefined }, async () => {
+		const { command } = loadExtension();
+		const stub = stubFetch({});
+		try {
+			const [notification] = await runCommand(command, "balance");
+			assert.equal(notification?.type, "error");
+			assert.match(notification?.message ?? "", /No management API key.*CORTECS_MANAGEMENT_API_KEY/);
+			assert.match(notification?.message ?? "", /management-key/);
+			assert.equal(stub.calls.length, 0);
+		} finally {
+			stub.restore();
+		}
+	});
+});
+
+test("reports a rejected management key without echoing it", async () => {
+	const workspace = makeWorkspace();
+	await withWorkspace(workspace, async () => {
+		for (const status of [401, 403]) {
+			const stub = stubFetch({
+				"/v1/manage/balance": () => new Response(JSON.stringify({ error: "denied" }), { status }),
+			});
+			try {
+				await withEnv({ CORTECS_MANAGEMENT_API_KEY: "secret-management-key" }, async () => {
+					const { command } = loadExtension();
+					const [notification] = await runCommand(command, "balance");
+					assert.equal(notification?.type, "error");
+					const message = notification?.message ?? "";
+					assert.match(message, new RegExp(`rejected \\(${status}`));
+					assert.match(message, /read:billing\.balance/);
+					assert.doesNotMatch(message, /secret-management-key/);
+				});
+			} finally {
+				stub.restore();
+			}
+		}
+	});
+});
+
+test("rejects malformed balance responses", async () => {
+	await withEnv({ CORTECS_MANAGEMENT_API_KEY: "management-key" }, async () => {
+		const cases: { response: () => unknown; pattern: RegExp }[] = [
+			{ response: () => ({ current_balance: "10", currency: "EUR" }), pattern: /unexpected balance payload/ },
+			{ response: () => ({ current_balance: 10, currency: "" }), pattern: /unexpected balance payload/ },
+			{
+				response: () => new Response("not json", { status: 200, headers: { "content-type": "application/json" } }),
+				pattern: /invalid JSON/,
+			},
+			{ response: () => new Response("unavailable", { status: 503 }), pattern: /failed: 503/ },
+		];
+		for (const { response, pattern } of cases) {
+			const stub = stubFetch({ "/v1/manage/balance": response });
+			try {
+				const { command } = loadExtension();
+				const [notification] = await runCommand(command, "balance");
+				assert.equal(notification?.type, "error");
+				assert.match(notification?.message ?? "", pattern);
+			} finally {
+				stub.restore();
+			}
+		}
+	});
+});
+
+test("reports an unreadable management key file", async () => {
+	const workspace = makeWorkspace();
+	await withWorkspace(workspace, async () => {
+		mkdirSync(join(workspace.agent, "extensions", "pi-cortecs", "management-key"));
+		await withEnv({ CORTECS_MANAGEMENT_API_KEY: undefined }, async () => {
+			const { command } = loadExtension();
+			const [notification] = await runCommand(command, "balance");
+			assert.equal(notification?.type, "error");
+			assert.match(notification?.message ?? "", /Management API key: cannot read/);
+		});
+	});
+});
+
+test("keeps the management key off catalog requests", async () => {
+	await withEnv({ CORTECS_MANAGEMENT_API_KEY: "management-key" }, async () => {
+		const { refresh, command } = loadExtension();
+		const stub = stubFetch({
+			"/v1/models": () => ({ data: [textModel()] }),
+			"/v1/manage/balance": () => ({ current_balance: 1, currency: "USD" }),
+		});
+		try {
+			await refresh(refreshContext({ credential: { type: "api_key", key: "inference-key" } }));
+			const [notification] = await runCommand(command, "balance");
+			assert.equal(notification?.type, "info");
+			assert.deepEqual(
+				stub.calls.map((call) => [new URL(call.url).pathname, call.authorization]),
+				[
+					["/v1/models", "Bearer inference-key"],
+					["/v1/manage/balance", "Bearer management-key"],
+				],
+			);
+		} finally {
+			stub.restore();
+		}
+	});
 });
 
 test("clamps the reported output limit", async () => {
