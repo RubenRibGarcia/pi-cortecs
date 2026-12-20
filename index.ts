@@ -80,6 +80,8 @@ const BALANCE_TIMEOUT_MS = 10_000;
 /** Every key config.json may contain. Unknown keys are an error, not silently ignored. */
 const CONFIG_KEYS = [
 	"currency",
+	"routing_fee_percent",
+	"vat_percent",
 	"eu_native",
 	"allow_zero_data_retention",
 	"allowed_providers",
@@ -95,6 +97,14 @@ const CONFIG_LABELS: Record<(typeof CONFIG_KEYS)[number], { label: string; hint:
 	currency: {
 		label: "Currency",
 		hint: "Pricing currency requested from /models",
+	},
+	routing_fee_percent: {
+		label: "Routing fee %",
+		hint: "Cortecs routing fee added to reference prices (default 3.5)",
+	},
+	vat_percent: {
+		label: "VAT %",
+		hint: "VAT applied to usage plus routing fee (e.g. 23 for Portugal; default 0)",
 	},
 	eu_native: {
 		label: "EU-only providers",
@@ -120,6 +130,8 @@ const UNSET_VALUE = "unset";
 const BOOLEAN_VALUES = [UNSET_VALUE, "on", "off"] as const;
 
 const DEFAULT_CURRENCY = "USD";
+/** Cortecs' published routing fee; applied to reference prices when config omits it. */
+const DEFAULT_ROUTING_FEE_PERCENT = 3.5;
 const FALLBACK_CONTEXT_WINDOW = 128_000;
 const FALLBACK_MAX_OUTPUT_TOKENS = 16_384;
 const DEFAULT_MAX_OUTPUT_CEILING = 32_768;
@@ -182,6 +194,8 @@ type ModelEntry = ChatModelConfig & {
 /** Filtering and pricing options for the catalog and for chat requests. */
 interface CortecsConfig {
 	currency?: string;
+	routing_fee_percent?: number;
+	vat_percent?: number;
 	eu_native?: boolean;
 	allow_zero_data_retention?: boolean;
 	allowed_providers?: string[];
@@ -522,6 +536,13 @@ function parseConfig(raw: unknown): { values: CortecsConfig; errors: string[] } 
 		else errors.push('"currency" must be a non-empty string');
 	}
 
+	for (const key of ["routing_fee_percent", "vat_percent"] as const) {
+		if (!(key in record)) continue;
+		const value = record[key];
+		if (typeof value === "number" && Number.isFinite(value) && value >= 0) values[key] = value;
+		else errors.push(`"${key}" must be a non-negative number`);
+	}
+
 	for (const key of ["eu_native", "allow_zero_data_retention"] as const) {
 		if (!(key in record)) continue;
 		const value = record[key];
@@ -592,6 +613,16 @@ function effectiveCurrency(config: CortecsConfig): string {
 	return config.currency ?? envText(CURRENCY_ENV) ?? DEFAULT_CURRENCY;
 }
 
+/**
+ * Scale Cortecs reference prices to the effective charge: the routing fee is applied to
+ * usage, then VAT on the fee-bearing total. PT (23%) with the default fee gives 1.035 * 1.23.
+ */
+function costMultiplier(config: CortecsConfig): number {
+	const fee = (config.routing_fee_percent ?? DEFAULT_ROUTING_FEE_PERCENT) / 100;
+	const vat = (config.vat_percent ?? 0) / 100;
+	return (1 + fee) * (1 + vat);
+}
+
 /** Query parameters for GET /models. Arrays are sent as repeated parameters. */
 function catalogQuery(config: CortecsConfig): string {
 	const params = new URLSearchParams({ currency: effectiveCurrency(config) });
@@ -640,7 +671,7 @@ function inputModalities(model: CortecsModel): ("text" | "image")[] {
 	return declared.includes("image") ? ["text", "image"] : ["text"];
 }
 
-function toModelEntry(model: CortecsModel, ceiling: number): ModelEntry | undefined {
+function toModelEntry(model: CortecsModel, ceiling: number, multiplier: number): ModelEntry | undefined {
 	const id = typeof model.id === "string" ? model.id.trim() : "";
 	if (!id || !supportsTextOutput(model)) return undefined;
 
@@ -659,10 +690,10 @@ function toModelEntry(model: CortecsModel, ceiling: number): ModelEntry | undefi
 		reasoning: hasFeature(model, "reasoning"),
 		input: inputModalities(model),
 		cost: {
-			input: price(pricing.input_token),
-			output: price(pricing.output_token),
-			cacheRead: price(pricing.cache_read_cost),
-			cacheWrite: price(pricing.cache_write_cost),
+			input: price(pricing.input_token) * multiplier,
+			output: price(pricing.output_token) * multiplier,
+			cacheRead: price(pricing.cache_read_cost) * multiplier,
+			cacheWrite: price(pricing.cache_write_cost) * multiplier,
 		},
 		contextWindow,
 		maxTokens: Math.max(1, Math.min(reportedMax, contextWindow, ceiling)),
@@ -688,10 +719,11 @@ async function loadCatalog(apiKey: string | undefined, signal: AbortSignal): Pro
 	const ceiling = envPositiveInt(MAX_OUTPUT_ENV, DEFAULT_MAX_OUTPUT_CEILING);
 
 	const payload = await requestJson<{ data?: CortecsModel[] }>(`/models?${catalogQuery(activeConfig)}`, apiKey, signal);
+	const multiplier = costMultiplier(activeConfig);
 
 	const models = Array.isArray(payload.data) ? payload.data : [];
 	const entries = models
-		.map((model) => toModelEntry(model, ceiling))
+		.map((model) => toModelEntry(model, ceiling, multiplier))
 		.filter((entry): entry is ModelEntry => entry !== undefined);
 
 	return withDisplayNames(entries).sort((a, b) => a.id.localeCompare(b.id));
@@ -829,6 +861,11 @@ function describeFilters(): string {
 function describeStatus(auth: ProviderAuthStatus): string {
 	const lines = [`${PROVIDER_NAME}: ${catalog.length} models (/cortecs models lists names and ids)`];
 	lines.push(`Pricing currency: ${effectiveCurrency(activeConfig)}`);
+	const fee = activeConfig.routing_fee_percent ?? DEFAULT_ROUTING_FEE_PERCENT;
+	const vat = activeConfig.vat_percent ?? 0;
+	lines.push(
+		`Cost adjustment: routing fee ${fee}%, VAT ${vat}% (\u00d7${Number(costMultiplier(activeConfig).toFixed(6))})`,
+	);
 	lines.push(describeFilters());
 	lines.push(describeInferenceKey(auth));
 	if (refreshedAt) lines.push(`Last refresh: ${new Date(refreshedAt).toISOString()}`);
@@ -937,6 +974,11 @@ function displayValue(key: (typeof CONFIG_KEYS)[number], config: CortecsConfig):
 	switch (key) {
 		case "currency":
 			return { kind: "text", value: config.currency ?? UNSET_VALUE };
+		case "routing_fee_percent":
+		case "vat_percent": {
+			const value = config[key];
+			return { kind: "text", value: value === undefined ? UNSET_VALUE : String(value) };
+		}
 		case "eu_native":
 		case "allow_zero_data_retention": {
 			const value = config[key];
@@ -960,6 +1002,14 @@ function applyDisplayValue(key: (typeof CONFIG_KEYS)[number], display: string, t
 			const value = display.trim();
 			if (value && value !== UNSET_VALUE) target.currency = value;
 			else delete target.currency;
+			return;
+		}
+		case "routing_fee_percent":
+		case "vat_percent": {
+			const value = display.trim();
+			if (!value || value === UNSET_VALUE) delete target[key];
+			// Invalid input becomes NaN so writeConfig's validation reports it instead of dropping it.
+			else target[key] = Number(value);
 			return;
 		}
 		case "eu_native":

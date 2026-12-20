@@ -1,5 +1,7 @@
 {
 	"currency": "USD",
+	"routing_fee_percent": 3.5,
+	"vat_percent": 0,
 	"eu_native": true,
 	"allow_zero_data_retention": true,
 	"allowed_providers": [],

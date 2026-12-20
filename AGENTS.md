@@ -98,9 +98,9 @@ plain `cortecs`; the config directory is `.pi/extensions/pi-cortecs/`.
 | Env         | `CORTECS_API_KEY`, `CORTECS_CURRENCY` (default `USD`), `CORTECS_MAX_OUTPUT_TOKENS` (default `32768`), `CORTECS_MANAGEMENT_API_KEY` (`/cortecs balance` only; falls back to `<agent dir>/extensions/pi-cortecs/management-key`)               |
 | Login       | `pi auth login cortecs --api-key` / `/login cortecs`; a stored key beats the env var                                                                                                                                                         |
 | Config file | `config.json` from `<cwd>/.pi/extensions/pi-cortecs/`, else `<agent dir>/extensions/pi-cortecs/` — first found wins, no merge, values beat env                                                                                               |
-| Config keys | `currency`, `eu_native`, `allow_zero_data_retention`, `allowed_providers`, `quantizations` (see `CONFIG_KEYS`; unknown = error)                                                                                                              |
+| Config keys | `currency`, `routing_fee_percent` (default 3.5), `vat_percent` (default 0), `eu_native`, `allow_zero_data_retention`, `allowed_providers`, `quantizations` (see `CONFIG_KEYS`; unknown = error)                                              |
 | Commands    | `/cortecs` (status), `/cortecs balance` (project balance via management key), `/cortecs models` (name + id table), `/cortecs config` (user by default, `g` toggles project, `s` saves), `/cortecs refresh` (reload config, refetch, persist) |
-| Mapping     | `context_size`→`contextWindow`, `max_output_tokens`→`maxTokens` (clamped to context and the ceiling), `input_modalities`→`input`, `supported_features`→`reasoning`, `pricing.*`→`cost`                                                       |
+| Mapping     | `context_size`→`contextWindow`, `max_output_tokens`→`maxTokens` (clamped to context and the ceiling), `input_modalities`→`input`, `supported_features`→`reasoning`, `pricing.*`→`cost` scaled by `(1 + routing_fee/100) × (1 + vat/100)`     |
 
 ## Directory Structure
 

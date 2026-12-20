@@ -142,6 +142,10 @@ function requireValue<T>(value: T | undefined | null, message: string): T {
 	return value;
 }
 
+function assertClose(actual: number, expected: number, message: string): void {
+	assert.ok(Math.abs(actual - expected) < 1e-9, `${message}: expected ${expected}, got ${actual}`);
+}
+
 function loadExtension(): LoadedExtension {
 	let providerId = "";
 	let config: ProviderConfig | undefined;
@@ -402,7 +406,11 @@ test("maps /models into chat models", async () => {
 		assert.deepEqual(vision.input, ["text", "image"]);
 		assert.equal(small.reasoning, false);
 		assert.equal(vision.reasoning, true);
-		assert.deepEqual(small.cost, { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 1.5 });
+		// Default routing fee is 3.5% and VAT defaults to 0, so every reference price scales by 1.035.
+		assertClose(small.cost.input, 1 * 1.035, "input cost");
+		assertClose(small.cost.output, 2 * 1.035, "output cost");
+		assertClose(small.cost.cacheRead, 0.5 * 1.035, "cache read cost");
+		assertClose(small.cost.cacheWrite, 1.5 * 1.035, "cache write cost");
 		assert.equal(small.contextWindow, 32_000);
 		assert.equal(small.maxTokens, 8_000);
 		assert.equal(small.provider, "cortecs");
@@ -895,6 +903,46 @@ test("config currency overrides the environment", async () => {
 	});
 });
 
+test("scales catalog costs by routing fee and VAT", async () => {
+	const workspace = makeWorkspace();
+	await withWorkspace(workspace, async () => {
+		workspace.writeConfig({ routing_fee_percent: 3.5, vat_percent: 23 });
+		const { refresh, command } = loadExtension();
+		const stub = stubFetch({ "/v1/models": () => ({ data: [textModel()] }) });
+		try {
+			const models = await refresh(refreshContext());
+			const model = requireValue(models[0], "missing model");
+			const multiplier = 1.035 * 1.23;
+			assertClose(model.cost.input, 1 * multiplier, "input cost");
+			assertClose(model.cost.output, 2 * multiplier, "output cost");
+			assertClose(model.cost.cacheRead, 0.5 * multiplier, "cache read cost");
+			assertClose(model.cost.cacheWrite, 1.5 * multiplier, "cache write cost");
+
+			const status = await statusOf(command);
+			assert.match(status.message, /Cost adjustment: routing fee 3\.5%, VAT 23% \(\u00d71\.27305\)/);
+		} finally {
+			stub.restore();
+		}
+	});
+});
+
+test("rejects invalid cost adjustment percentages", async () => {
+	const workspace = makeWorkspace();
+	await withWorkspace(workspace, async () => {
+		for (const bad of [{ routing_fee_percent: -1 }, { vat_percent: "23" }]) {
+			workspace.writeConfig(bad);
+			const { refresh } = loadExtension();
+			const stub = stubFetch({ "/v1/models": () => ({ data: [textModel()] }) });
+			try {
+				await assert.rejects(() => refresh(refreshContext()), /must be a non-negative number/);
+				assert.equal(stub.calls.length, 0, "must not fetch with an invalid config");
+			} finally {
+				stub.restore();
+			}
+		}
+	});
+});
+
 test("falls back to the agent-directory config", async () => {
 	const workspace = makeWorkspace();
 	await withWorkspace(workspace, async () => {
@@ -1064,8 +1112,10 @@ test("saving writes the JSON key and refreshes the catalog", async () => {
 		const { command } = loadExtension();
 
 		const { notifications, refreshes } = await runConfigView(command, async (panel) => {
-			// Move to the eu_native row and toggle it on -> off -> unset -> on? Just toggle once:
-			// from `on` the next value is `off`, which writes the boolean false (not a display word).
+			// Rows are currency, routing_fee_percent, vat_percent, eu_native: move down to
+			// eu_native and toggle it once from `on` to `off` (writes JSON false, not a display word).
+			panel.component.handleInput?.("\u001b[B");
+			panel.component.handleInput?.("\u001b[B");
 			panel.component.handleInput?.("\u001b[B");
 			panel.component.handleInput?.("\r");
 			panel.component.handleInput?.("s");
@@ -1107,6 +1157,62 @@ test("edits a text key through its input submenu and saves it", async () => {
 	});
 });
 
+test("edits percentage keys through the panel", async () => {
+	const workspace = makeWorkspace();
+	await withWorkspace(workspace, async () => {
+		workspace.writeGlobalConfig({ routing_fee_percent: 3.5 });
+		const { command } = loadExtension();
+
+		const { refreshes } = await runConfigView(command, async (panel) => {
+			// Row 1: routing_fee_percent seeded with 3.5 -> clear and type 4.
+			panel.component.handleInput?.("\u001b[B");
+			panel.component.handleInput?.("\r");
+			for (let i = 0; i < 3; i++) panel.component.handleInput?.("\u007f");
+			panel.component.handleInput?.("4");
+			panel.component.handleInput?.("\r");
+			// Row 2: vat_percent seeded with unset -> clear and type 23.
+			panel.component.handleInput?.("\u001b[B");
+			panel.component.handleInput?.("\r");
+			for (let i = 0; i < 5; i++) panel.component.handleInput?.("\u007f");
+			panel.component.handleInput?.("2");
+			panel.component.handleInput?.("3");
+			panel.component.handleInput?.("\r");
+			panel.component.handleInput?.("s");
+		});
+
+		const saved = JSON.parse(readFileSync(workspace.globalConfig, "utf8")) as Record<string, unknown>;
+		assert.equal(saved.routing_fee_percent, 4);
+		assert.equal(saved.vat_percent, 23);
+		assert.equal(refreshes, 1);
+	});
+});
+
+test("refuses to save an invalid percentage from the panel", async () => {
+	const workspace = makeWorkspace();
+	await withWorkspace(workspace, async () => {
+		workspace.writeGlobalConfig({ routing_fee_percent: 3.5 });
+		const { command } = loadExtension();
+
+		const { notifications, refreshes } = await runConfigView(command, async (panel) => {
+			panel.component.handleInput?.("\u001b[B");
+			panel.component.handleInput?.("\r");
+			for (let i = 0; i < 3; i++) panel.component.handleInput?.("\u007f");
+			panel.component.handleInput?.("-");
+			panel.component.handleInput?.("1");
+			panel.component.handleInput?.("\r");
+			panel.component.handleInput?.("s");
+			panel.component.handleInput?.("\u001b");
+		});
+
+		assert.equal(refreshes, 0, "an invalid save never refreshes");
+		assert.ok(
+			notifications.some((note) => note.type === "error" && note.message.includes("non-negative number")),
+			"the invalid percentage is reported",
+		);
+		assert.deepEqual(JSON.parse(readFileSync(workspace.globalConfig, "utf8")), { routing_fee_percent: 3.5 });
+	});
+});
+
 test("switches the panel to the project config and saves there", async () => {
 	const workspace = makeWorkspace();
 	await withWorkspace(workspace, async () => {
@@ -1120,6 +1226,9 @@ test("switches the panel to the project config and saves there", async () => {
 			const lines = (panel.component.render?.(80) ?? []).join("\n");
 			assert.match(lines, /Editing project config:/);
 			assert.match(lines, /EU-only providers\s+on/, "the project file's values load on switch");
+			// Move past currency, routing_fee_percent and vat_percent to eu_native.
+			panel.component.handleInput?.("\u001b[B");
+			panel.component.handleInput?.("\u001b[B");
 			panel.component.handleInput?.("\u001b[B");
 			panel.component.handleInput?.("\r");
 			panel.component.handleInput?.("s");
@@ -1141,7 +1250,9 @@ test("marks unsaved changes and reloads the target config on scope switch", asyn
 		await runConfigView(command, async (panel) => {
 			const render = (): string => (panel.component.render?.(80) ?? []).join("\n");
 			assert.doesNotMatch(render(), /Cortecs config \*/, "clean values carry no marker");
-			// Move to eu_native and toggle unset -> on so the user config has an unsaved edit.
+			// Move to eu_native (row 3) and toggle unset -> on so the user config has an unsaved edit.
+			panel.component.handleInput?.("\u001b[B");
+			panel.component.handleInput?.("\u001b[B");
 			panel.component.handleInput?.("\u001b[B");
 			panel.component.handleInput?.("\r");
 			const dirty = render();

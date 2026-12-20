@@ -61,6 +61,8 @@ not re-read per request.
 ```json
 {
 	"currency": "USD",
+	"routing_fee_percent": 3.5,
+	"vat_percent": 0,
 	"eu_native": true,
 	"allow_zero_data_retention": true,
 	"allowed_providers": ["nebius", "google"],
@@ -73,6 +75,8 @@ See [`config.example.json`](./config.example.json).
 | Key                         | Type     | Default                            | Effect                                                                                       |
 | --------------------------- | -------- | ---------------------------------- | -------------------------------------------------------------------------------------------- |
 | `currency`                  | string   | `CORTECS_CURRENCY`, else `USD`     | Pricing currency requested from `/models`. Overrides `CORTECS_CURRENCY`.                     |
+| `routing_fee_percent`       | number   | `3.5`                              | Cortecs routing fee added to reference prices. Must be `>= 0`.                               |
+| `vat_percent`               | number   | `0`                                | VAT applied on top of usage plus routing fee (e.g. `23` for Portugal). Must be `>= 0`.       |
 | `eu_native`                 | boolean  | unset — filter not sent            | Only providers based and regulated in the EU.                                                |
 | `allow_zero_data_retention` | boolean  | unset — filter not sent            | Only providers offering zero data retention.                                                 |
 | `allowed_providers`         | string[] | `[]` — no provider restriction     | Restrict to models available on at least one listed provider. Sent as repeated query params. |
@@ -80,6 +84,13 @@ See [`config.example.json`](./config.example.json).
 
 A key left out is not sent at all, so the default is whatever Cortecs does when the parameter is
 absent — the extension only falls back itself for `currency`.
+
+`routing_fee_percent` and `vat_percent` scale the prices mapped into Pi's model `cost` (all of
+input, output and cache read/write) so session cost estimates approximate the effective Cortecs
+charge: `(1 + routing_fee_percent / 100) × (1 + vat_percent / 100)`. With Cortecs' 3.5% fee and
+23% Portuguese VAT that is `1.035 × 1.23 = 1.27305`. The adjustment is applied when the catalog is
+fetched, so after editing either key run `/cortecs refresh` (or save from `/cortecs config`).
+`/cortecs` status shows the active factor and percentages.
 
 Filter keys are applied twice: as `GET /models` query parameters, and as fields on every chat
 request body. Listing and routing therefore agree — a `eu_native` catalog cannot silently route
