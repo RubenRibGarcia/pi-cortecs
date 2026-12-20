@@ -99,7 +99,7 @@ plain `cortecs`; the config directory is `.pi/extensions/pi-cortecs/`.
 | Login       | `pi auth login cortecs --api-key` / `/login cortecs`; a stored key beats the env var                                                                                                   |
 | Config file | `config.json` from `<cwd>/.pi/extensions/pi-cortecs/`, else `<agent dir>/extensions/pi-cortecs/` — first found wins, no merge, values beat env                                         |
 | Config keys | `currency`, `eu_native`, `allow_zero_data_retention`, `allowed_providers`, `quantizations` (see `CONFIG_KEYS`; unknown = error)                                                        |
-| Commands    | `/cortecs` (status), `/cortecs models` (name + id table), `/cortecs refresh` (reload config, refetch, persist)                                                                         |
+| Commands    | `/cortecs` (status), `/cortecs models` (name + id table), `/cortecs config` (user by default, `g` toggles project, `s` saves), `/cortecs refresh` (reload config, refetch, persist)    |
 | Mapping     | `context_size`→`contextWindow`, `max_output_tokens`→`maxTokens` (clamped to context and the ceiling), `input_modalities`→`input`, `supported_features`→`reasoning`, `pricing.*`→`cost` |
 
 ## Directory Structure

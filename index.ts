@@ -41,7 +41,16 @@ import {
 	type ProviderConfig,
 	type ProviderModelConfig,
 } from "@earendil-works/pi-coding-agent";
-import { Container, type Component, Input, type SettingItem, SettingsList, Text } from "@earendil-works/pi-tui";
+import {
+	type AutocompleteItem,
+	Container,
+	type Component,
+	Input,
+	type SettingItem,
+	SettingsList,
+	Text,
+	truncateToWidth,
+} from "@earendil-works/pi-tui";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/compat";
 import type { Api, Model } from "@earendil-works/pi-ai";
 
@@ -179,6 +188,9 @@ interface ConfigLoad {
 	path?: string;
 	error?: string;
 }
+
+/** Which config file the `/cortecs config` panel edits. */
+type ConfigScope = "user" | "project";
 
 // =============================================================================
 // State (one provider instance per process)
@@ -427,13 +439,25 @@ function withDisplayNames(entries: ModelEntry[]): ModelEntry[] {
 // Config file
 // =============================================================================
 
+function projectConfigPath(): string {
+	return join(process.cwd(), CONFIG_DIR_NAME, "extensions", EXTENSION_NAME, CONFIG_FILE);
+}
+
+function userConfigPath(): string {
+	return join(getAgentDir(), "extensions", EXTENSION_NAME, CONFIG_FILE);
+}
+
+function configPathForScope(scope: ConfigScope): string {
+	return scope === "user" ? userConfigPath() : projectConfigPath();
+}
+
 /**
  * Candidate config locations, most specific first: the project's
  * `.pi/extensions/pi-cortecs/config.json`, then the agent directory's equivalent.
  */
 function configPaths(): string[] {
-	const project = join(process.cwd(), CONFIG_DIR_NAME, "extensions", EXTENSION_NAME, CONFIG_FILE);
-	const user = join(getAgentDir(), "extensions", EXTENSION_NAME, CONFIG_FILE);
+	const project = projectConfigPath();
+	const user = userConfigPath();
 	return project === user ? [project] : [project, user];
 }
 
@@ -479,27 +503,33 @@ function parseConfig(raw: unknown): { values: CortecsConfig; errors: string[] } 
 	return { values, errors };
 }
 
+/** Read and validate one config file. A missing file is not an error. */
+function readConfigFile(path: string): ConfigLoad {
+	let text: string;
+	try {
+		text = readFileSync(path, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { values: {} };
+		return { values: {}, path, error: `cannot read ${path}: ${errorText(error)}` };
+	}
+
+	let raw: unknown;
+	try {
+		raw = JSON.parse(text);
+	} catch (error) {
+		return { values: {}, path, error: `${path}: invalid JSON (${errorText(error)})` };
+	}
+
+	const { values, errors } = parseConfig(raw);
+	if (errors.length > 0) return { values: {}, error: `${path}: ${errors.join("; ")}` };
+	return { values, path };
+}
+
 /** Read the first config file that exists. Missing files are not an error. */
 function readConfig(): ConfigLoad {
 	for (const path of configPaths()) {
-		let text: string;
-		try {
-			text = readFileSync(path, "utf8");
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-			return { values: {}, path, error: `cannot read ${path}: ${errorText(error)}` };
-		}
-
-		let raw: unknown;
-		try {
-			raw = JSON.parse(text);
-		} catch (error) {
-			return { values: {}, path, error: `${path}: invalid JSON (${errorText(error)})` };
-		}
-
-		const { values, errors } = parseConfig(raw);
-		if (errors.length > 0) return { values: {}, path, error: `${path}: ${errors.join("; ")}` };
-		return { values, path };
+		const loaded = readConfigFile(path);
+		if (loaded.error || loaded.path) return loaded;
 	}
 
 	return { values: {} };
@@ -849,24 +879,12 @@ function configFromDisplay(display: Record<string, string>): CortecsConfig {
 }
 
 /**
- * Where a save writes: the file currently in effect, else the project's config path.
- * Writing the winning file avoids silently shadowing an existing global config.
- */
-function configWritePath(): string {
-	return (
-		configPath ?? configPaths()[0] ?? join(process.cwd(), CONFIG_DIR_NAME, "extensions", EXTENSION_NAME, CONFIG_FILE)
-	);
-}
-
-/**
  * Persist a validated config. The object is re-validated before writing so the panel can
  * never produce a file the extension itself would reject.
  */
-function writeConfig(values: CortecsConfig): string | undefined {
+function writeConfig(values: CortecsConfig, path: string): string | undefined {
 	const { errors } = parseConfig(values);
 	if (errors.length > 0) return errors.join("; ");
-
-	const path = configWritePath();
 	try {
 		mkdirSync(dirname(path), { recursive: true });
 		writeFileSync(path, `${JSON.stringify(values, null, 2)}\n`, "utf8");
@@ -931,49 +949,86 @@ function configItems(config: CortecsConfig, onSubmenuChange: (open: boolean) => 
 }
 
 /**
- * `/cortecs config`: an interactive panel over the same keys config.json holds. The panel
- * writes the file the extension would read, then refreshes so the listing and the routing
- * filters change together (they must never disagree).
+ * `/cortecs config`: an interactive panel over the same keys config.json holds. It edits the
+ * user config by default and can switch to the project config; saving writes the selected
+ * file, then refreshes so the listing and the routing filters change together (they must
+ * never disagree).
  */
 async function openConfigView(ctx: ExtensionCommandContext): Promise<void> {
 	if (ctx.mode !== "tui") {
-		ctx.ui.notify(`/cortecs config needs TUI mode. Edit ${configWritePath()} and run /cortecs refresh.`, "warning");
+		ctx.ui.notify(
+			`/cortecs config needs TUI mode. Edit ${userConfigPath()} (user) or ${projectConfigPath()} (project), then run /cortecs refresh.`,
+			"warning",
+		);
 		return;
 	}
 
 	// A refresh failure keeps the panel open so the error is seen where it happened and the
 	// user can adjust and retry, rather than discovering it after the panel closed.
 	let lastError: string | undefined;
+	let scope: ConfigScope = "user";
 	for (;;) {
+		// A broken winning config still fails closed before the panel opens, as it did before.
 		const loaded = readConfig();
 		if (loaded.error) {
 			ctx.ui.notify(`${PROVIDER_NAME} config: ${loaded.error}`, "error");
 			return;
 		}
+		const target = readConfigFile(configPathForScope(scope));
+		if (target.error) {
+			ctx.ui.notify(`${PROVIDER_NAME} config: ${target.error}`, "error");
+			return;
+		}
 
 		const result = await ctx.ui.custom<{ saved: boolean } | undefined>((tui, theme, _kb, done) => {
-			// Local edit state: nothing touches disk until the user saves.
+			// Local edit state: nothing touches disk until the user saves. `baseline` is the
+			// saved file's display values, so a differing `display` entry marks a dirty row.
 			const display: Record<string, string> = {};
-			for (const key of CONFIG_KEYS) display[key] = displayValue(key, loaded.values).value;
+			const baseline: Record<string, string> = {};
+			for (const key of CONFIG_KEYS) {
+				const value = displayValue(key, target.values).value;
+				display[key] = value;
+				baseline[key] = value;
+			}
+			let currentScope = scope;
+
+			const scopeLine = (value: ConfigScope): string =>
+				theme.fg("dim", `  Editing ${value} config: ${configPathForScope(value)}`);
 
 			const container = new Container();
 			container.addChild(new DynamicBorder((str) => theme.fg("accent", str)));
-			container.addChild(new Text(theme.fg("accent", theme.bold(`${PROVIDER_NAME} config`))));
+			const titleText = new Text(theme.fg("accent", theme.bold(`${PROVIDER_NAME} config`)));
+			container.addChild(titleText);
+			const targetText = new Text(scopeLine(currentScope));
+			container.addChild(targetText);
 			if (lastError) container.addChild(new Text(theme.fg("error", lastError)));
 
 			// SettingsList keeps its submenu component private, so track whether one is open from
 			// the callbacks this code controls: the `submenu` factory opens it and `done` closes it.
-			// While open, `s` is ordinary text input rather than the save key.
+			// While open, `s` and `g` are ordinary text input rather than panel keys.
 			let submenuOpen = false;
 
+			const items = configItems(target.values, (open) => {
+				submenuOpen = open;
+			});
+			const baseLabels = new Map(items.map((item) => [item.id, item.label]));
+			const refreshDirtyMarkers = (): void => {
+				let dirty = false;
+				for (const item of items) {
+					const changed = display[item.id] !== baseline[item.id];
+					if (changed) dirty = true;
+					item.label = `${baseLabels.get(item.id) ?? item.label}${changed ? " *" : ""}`;
+				}
+				titleText.setText(theme.fg("accent", theme.bold(`${PROVIDER_NAME} config${dirty ? " *" : ""}`)));
+			};
+
 			const settingsList = new SettingsList(
-				configItems(loaded.values, (open) => {
-					submenuOpen = open;
-				}),
+				items,
 				Math.min(CONFIG_KEYS.length + 2, 15),
 				getSettingsListTheme(),
 				(id, newValue) => {
 					display[id] = newValue;
+					refreshDirtyMarkers();
 				},
 				() => {
 					// Escape cancels: discard the edits, write nothing.
@@ -981,7 +1036,23 @@ async function openConfigView(ctx: ExtensionCommandContext): Promise<void> {
 				},
 			);
 
-			container.addChild(settingsList);
+			// SettingsList renders its own hint line; append the panel keys to that same line so
+			// the panel reads as one footer rather than two stacked hints. While a submenu is
+			// open it renders no hint line, so leave its input untouched.
+			container.addChild({
+				capturesViewportInput: settingsList.capturesViewportInput,
+				render: function panelListRender(width: number) {
+					const lines = [...settingsList.render(width)];
+					if (submenuOpen || lines.length === 0) return lines;
+					const lastIndex = lines.length - 1;
+					const extra = theme.fg("dim", " · s to save · g switch scope");
+					lines[lastIndex] = truncateToWidth(`${lines[lastIndex] ?? ""}${extra}`, width);
+					return lines;
+				},
+				invalidate: function panelListInvalidate() {
+					settingsList.invalidate();
+				},
+			});
 			container.addChild(new DynamicBorder((str) => theme.fg("accent", str)));
 
 			return {
@@ -994,12 +1065,32 @@ async function openConfigView(ctx: ExtensionCommandContext): Promise<void> {
 				},
 				handleInput: function panelHandleInput(data: string) {
 					if ((data === "s" || data === "S") && !submenuOpen) {
-						const error = writeConfig(configFromDisplay(display));
+						const error = writeConfig(configFromDisplay(display), configPathForScope(currentScope));
 						if (error) {
 							ctx.ui.notify(`${PROVIDER_NAME} config: ${error}`, "error");
 							return;
 						}
 						done({ saved: true });
+						return;
+					}
+					if ((data === "g" || data === "G") && !submenuOpen) {
+						const nextScope: ConfigScope = currentScope === "user" ? "project" : "user";
+						const next = readConfigFile(configPathForScope(nextScope));
+						if (next.error) {
+							ctx.ui.notify(`${PROVIDER_NAME} config: ${next.error}`, "error");
+							return;
+						}
+						currentScope = nextScope;
+						scope = nextScope;
+						for (const key of CONFIG_KEYS) {
+							const value = displayValue(key, next.values).value;
+							display[key] = value;
+							baseline[key] = value;
+							settingsList.updateValue(key, value);
+						}
+						refreshDirtyMarkers();
+						targetText.setText(scopeLine(currentScope));
+						tui.requestRender();
 						return;
 					}
 					settingsList.handleInput(data);
@@ -1027,6 +1118,16 @@ async function openConfigView(ctx: ExtensionCommandContext): Promise<void> {
 // Extension entry point
 // =============================================================================
 
+const COMMAND_ARGUMENTS = ["config", "models", "refresh"] as const;
+
+type CommandArgument = (typeof COMMAND_ARGUMENTS)[number];
+
+const COMMAND_ARGUMENT_DESCRIPTIONS: Record<CommandArgument, string> = {
+	config: "Edit extension settings in an interactive panel",
+	models: "List model display names and ids",
+	refresh: "Reload config.json and refetch the catalog",
+};
+
 export default function cortecsExtension(pi: ExtensionAPI) {
 	// Read filters now: print mode restores the catalog without a network refresh, and
 	// chat requests must carry the same filters as the catalog that was listed.
@@ -1045,6 +1146,17 @@ export default function cortecsExtension(pi: ExtensionAPI) {
 
 	pi.registerCommand("cortecs", {
 		description: `Show ${PROVIDER_NAME} catalog status, list models (/cortecs models), or refresh it (/cortecs refresh)`,
+		getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
+			// The command takes at most one argument; don't offer more after it.
+			const trimmed = prefix.trimStart();
+			if (/\s/.test(trimmed)) return null;
+			const items = COMMAND_ARGUMENTS.filter((value) => value.startsWith(trimmed)).map((value) => ({
+				value,
+				label: value,
+				description: COMMAND_ARGUMENT_DESCRIPTIONS[value],
+			}));
+			return items.length > 0 ? items : null;
+		},
 		handler: async (args: string, ctx: ExtensionCommandContext) => {
 			const mode = args.trim();
 
