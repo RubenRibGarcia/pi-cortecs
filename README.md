@@ -105,7 +105,8 @@ by `/cortecs`) and no catalog request is made, while the last validated config s
   broken config file is reported instead of being overwritten.
 - `/cortecs refresh` — reload `config.json`, refresh the catalog over the network, and persist it.
 
-An unrecognised argument is reported instead of silently showing the status.
+Argument completion suggests `config`, `models` and `refresh` after `/cortecs `. An
+unrecognised argument is reported instead of silently showing the status.
 
 ## Model names
 
